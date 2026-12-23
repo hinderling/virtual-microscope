@@ -86,13 +86,12 @@ class Heart:
         # Muscle volume is conserved: the cavity gives way, the wall thickens
         rv_in = np.sqrt(np.maximum(rv**2 - self.rv0**2 * (1 - self.wall_v**2) * (1 - 0.18 * act_v), (0.16 * self.rv0) ** 2))
         ra_in = np.sqrt(np.maximum(ra**2 - self.ra0**2 * (1 - self.wall_a**2), (0.25 * self.ra0) ** 2))
-        swell = 1.0 + 0.0 * edema
+        swell = 1.0 - 0.10 * min(edema, 2.0)
         vc = self.v0 + np.array([1.5, 0.9]) * vm + np.array([-0.5, 0.0]) * am
         ac = self.a0 + np.array([-2.0, 0.6]) * vm + np.array([-1.1, -0.2]) * am
         if edema:       # a fluid-filled sac stretches the heart into a string
             vc = vc + np.array([-1.5, 3.5]) * edema
             ac = ac + np.array([1.5, 1.5]) * edema
-            swell = 1.0 - 0.10 * min(edema, 2.0)
         bulb = 1.0 + 0.30 * s * float(_pulse(c, 0.27, 0.52, 1.10))
         sac = self.sac0 * (1.0 + edema * (0.10 + 0.34 * np.exp(-0.5 * ((t - 1.75) / 0.75) ** 2)))
         links = self._links(ac, vc, ra * swell, rv * swell, bulb)
@@ -125,7 +124,7 @@ class Heart:
         return pts
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _polar(tab, th):
     """Periodic linear lookup in a table over the angle."""
     f = th * (NTH / (2.0 * np.pi))
@@ -135,7 +134,7 @@ def _polar(tab, th):
     return tab[i] * (1.0 - t) + tab[(i + 1) % NTH] * t
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
                 cx, cy, rv, rvi, ra, rai, rv0, ra0, vx, vy, ax, ay, twist, bx, by, bulb, sac,
                 links, mid, fine, edge, cell, cloud):
@@ -248,7 +247,7 @@ def paint_heart(rx, ry, x0, y0, x1, y1, phi, haze, blood, myo, endo, light,
             ey = py - by
             u = 0.62 * ex - 0.78 * ey
             v = 0.78 * ex + 0.62 * ey
-            q = np.sqrt((u / 7.2) ** 2 + (v / ((3.9 - 0.16 * u) * bulb)) ** 2)
+            q = np.sqrt((u / 7.2) ** 2 + (v / (max(3.9 - 0.16 * u, 0.8) * bulb)) ** 2)
             if q < 1.0:
                 o = np.sqrt(1.0 - q * q)
                 shell = o - (np.sqrt(0.55 - q * q) if q * q < 0.55 else 0.0)

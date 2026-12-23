@@ -27,7 +27,7 @@ N_DEF = 11
 
 # ── Living deformation of the whole body ─────────────────────────────────────
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def displacement(x, y, p):
     """Smooth displacement (world units) of the tissue that rests at ``(x, y)``."""
     ux, uy = p[D_DX], p[D_DY]
@@ -69,7 +69,7 @@ def displacement(x, y, p):
     return ux, uy
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def rest_maps(x0, y0, scale, ca, sa, p, rx, ry):
     """Resting-pose coordinate of every view pixel (deformation on a coarse grid, then bilinear)."""
     h, w = rx.shape
@@ -104,7 +104,7 @@ def rest_maps(x0, y0, scale, ca, sa, p, rx, ry):
             ry[iy, ix] = a * (1 - ty) + b * ty
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def displace_points(pos, p, out):
     for i in range(pos.shape[0]):
         ux, uy = displacement(pos[i, 0], pos[i, 1], p)
@@ -113,7 +113,7 @@ def displace_points(pos, p, out):
         out[i, 2] = pos[i, 2]
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def paint_pectoral_fin(rx, ry, angle, fold, phi, near, tan, fibre, cloud, near_tile):
     """Paddle-shaped fin on the near flank; ``fold`` is how far it is swung away from the body (rad)."""
     h, w = rx.shape
@@ -150,7 +150,7 @@ def paint_pectoral_fin(rx, ry, angle, fold, phi, near, tan, fibre, cloud, near_t
 
 # ── Sampling the atlas ───────────────────────────────────────────────────────
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def sample_light(phi, ink, tops, level, rx, ry, scale, thr, churn,
                  pn, pm, pf, near, mid, far, scat, fine, fibre, ctile):
     """Atlas -> view for transmitted light.
@@ -210,7 +210,7 @@ def sample_light(phi, ink, tops, level, rx, ry, scale, thr, churn,
             scat[iy, ix] = q7
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def sample_gfp(gfp, level, rx, ry, isv_len, gn, gm, gf, auto):
     """Atlas -> view for flk1:GFP. Segmental vessels show only up to their current length."""
     h, w = rx.shape
@@ -231,14 +231,14 @@ def sample_gfp(gfp, level, rx, ry, isv_len, gn, gm, gf, auto):
             v1 = a * gfp[j, i, 1] + b * gfp[j, i + 1, 1] + c * gfp[j + 1, i, 1] + d * gfp[j + 1, i + 1, 1]
             v2 = a * gfp[j, i, 2] + b * gfp[j, i + 1, 2] + c * gfp[j + 1, i, 2] + d * gfp[j + 1, i + 1, 2]
             v3 = a * gfp[j, i, 3] + b * gfp[j, i + 1, 3] + c * gfp[j + 1, i, 3] + d * gfp[j + 1, i + 1, 3]
-            jn, in_ = int(fy + 0.5), int(fx + 0.5)
-            q = gfp[min(jn, ah - 1), min(in_, aw - 1), 4]
-            if q > 0:
-                ln = isv_len[q - 1]
-                if ln < 0.999:
-                    f = gfp[min(jn, ah - 1), min(in_, aw - 1), 5] / 255.0
-                    keep = sstep(ln + 0.02, ln - 0.03, f)
-                    if (q - 1) % 2 == 0:
+            jn, in_ = min(int(fy + 0.5), ah - 1), min(int(fx + 0.5), aw - 1)
+            for side in range(2):
+                q = gfp[jn, in_, 4 + 2 * side]
+                if q > 0 and isv_len[q - 1] < 0.999:
+                    ln = isv_len[q - 1]
+                    # a retracting sprout tapers off instead of ending in a cut
+                    keep = sstep(ln + 0.02, ln - 0.06, gfp[jn, in_, 5 + 2 * side] / 255.0)
+                    if side == 0:
                         v0 *= keep
                     else:
                         v2 *= keep
@@ -247,7 +247,7 @@ def sample_gfp(gfp, level, rx, ry, isv_len, gn, gm, gf, auto):
 
 # ── Transmitted-light shading ────────────────────────────────────────────────
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def shade(pn, pm, pf, near, mid, far, scat, dn, dm, df, scale, light, out):
     """Refraction plus absorption -> linear RGB (0..255), warm halogen light."""
     h, w = pm.shape
@@ -280,7 +280,7 @@ def shade(pn, pm, pf, near, mid, far, scat, dn, dm, df, scale, light, out):
             out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.38 * yolk + 0.34 * xan + 0.68 * blood + 1.18 * od)) + 31.0 * sheen
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def add_camera_noise(img, tile, ox, oy, a, b, chroma):
     """Shot and read noise from a large pre-drawn tile at a random offset; returns uint8 RGB."""
     h, w = img.shape[0], img.shape[1]
@@ -306,7 +306,7 @@ def noise_tile() -> np.ndarray:
 
 # ── The medium: agarose, debris, bubbles; and dirt on the optics ─────────────
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _specks(field, sx, sy, r, amp, ring, scale, x0, y0, ca, sa):
     """Small particles as defocused discs with diffraction rings (multiplicative)."""
     h, w = field.shape

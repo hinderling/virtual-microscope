@@ -27,7 +27,7 @@ def _periodic_blur(img: np.ndarray, sx: float, sy: float) -> np.ndarray:
     return ((out - out.mean()) / out.std()).astype(np.float32)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _worley(jx, jy, rnd, edge, cell, near):
     """Periodic jittered-grid Voronoi tile: border distance, per-cell value, centre distance."""
     g = jx.shape[0]
@@ -81,7 +81,7 @@ def tiles() -> dict[str, np.ndarray]:
     }
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def tex(tile, x, y):
     """Bilinear lookup in a periodic tile."""
     fx = np.floor(x)
@@ -99,7 +99,7 @@ def tex(tile, x, y):
     return a * (1.0 - ty) + b * ty
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def sstep(a, b, x):
     """Smoothstep from 0 at ``a`` to 1 at ``b`` (either order)."""
     t = (x - a) / (b - a)
@@ -110,7 +110,7 @@ def sstep(a, b, x):
     return t * t * (3.0 - 2.0 * t)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def tube_distance(q, along, pts, ox, oy, s):
     """Distance to a polyline, divided by its local radius, into ``q`` (1 = tube wall).
 

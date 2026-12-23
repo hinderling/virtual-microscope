@@ -74,11 +74,11 @@ class Circulation:
             elif v.name.startswith("cvp_lane"):
                 side.append((vein, nearest(vein, *v.pts[0, :2]), i, 0.05))
             elif v.name == "siv":
-                side.append((aorta, nearest(aorta, 470.0, v.pts[0, 1]), i, 0.03))
+                side.append((aorta, nearest(aorta, *v.pts[0, :2]), i, 0.03))
             elif v.name == "siv2":
-                side.append((names["siv"], 4.0, i, 0.30))
+                side.append((names["siv"], nearest(names["siv"], *v.pts[0, :2]), i, 0.30))
             elif v.name == "jaw":
-                side.append((names["arch3"], 6.0, i, 0.12))
+                side.append((names["arch3"], nearest(names["arch3"], *v.pts[0, :2]), i, 0.12))
             elif v.name.startswith("cta"):
                 side.append((names["bca"], nearest(names["bca"], *v.pts[0, :2]), i, 0.25))
         self.side = np.array(sorted(side), float).reshape(-1, 4)
@@ -106,13 +106,13 @@ class Circulation:
                 self.side, isv_open, FLOW_WAVE, self.heart, hpath, hlen)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _rand(lcg, i):
     lcg[i] = (lcg[i] * np.uint64(1103515245) + np.uint64(12345)) & np.uint64(0x7FFFFFFF)
     return (lcg[i] >> np.uint64(8)) / 8388608.0
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _row(pts, a, n, f):
     """Position, half width and normal at fraction ``f`` of a uniformly sampled polyline."""
     g = min(max(f, 0.0), 1.0) * (n - 1)
@@ -129,7 +129,7 @@ def _row(pts, a, n, f):
     return x, y, r, ax / m, ay / m
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _wave_at(wave, c):
     f = (c - np.floor(c)) * wave.shape[0]
     k = int(f) % wave.shape[0]
@@ -137,7 +137,7 @@ def _wave_at(wave, c):
     return wave[k] * (1 - t) + wave[(k + 1) % wave.shape[0]] * t
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _advect(dt, phase0, phase1, drive, vessel, s, r1, r2, tumble, spin, off, pos, vel, lcg, pts, start, length, speed, pulse, z, isv, dist,
             exit0, exits, side, isv_open, wave, heart, hpath, hlen):
     n = s.shape[0]
@@ -246,7 +246,7 @@ def _advect(dt, phase0, phase1, drive, vessel, s, r1, r2, tumble, spin, off, pos
         tumble[i] += spin[i] * (0.4 + 0.03 * moved / max(dt, 1e-6)) * dt
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def splat_cells(pos, vel, size, tumble, x0, y0, scale, ca, sa, smear, phi_n, phi_m, blood_n, blood_m, dphi, dens):
     """Draw cells as nucleated ellipsoids, drawn out along their path by the exposure time."""
     h, w = phi_m.shape

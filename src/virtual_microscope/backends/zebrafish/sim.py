@@ -133,7 +133,7 @@ class ZebrafishSim(SimBase):
         ]
         # Let the cells spread through the network before the first picture
         for _ in range(500):
-            self._advance_blood(0.05)
+            self._advance_blood(0.05, 0.05 * self._cardiac_freq)
 
     # ── Physiology ───────────────────────────────────────────────────────
 
@@ -233,7 +233,7 @@ class ZebrafishSim(SimBase):
         self._gulp_phase += 0.95 * warm * dt
         while self._time >= self._next_twitch:
             r = self._move_rng
-            self._twitch = (self._next_twitch, r.uniform(0.45, 1.0) * self._mobility, r.choice([-1.0, 1.0]))
+            self._twitch = (self._next_twitch, r.uniform(0.6, 1.0) * self._mobility, r.choice([-1.0, 1.0]))
             self._next_twitch += 2.5 + r.exponential(17.0)
         while self._time >= self._next_fin:
             r = self._move_rng
@@ -243,14 +243,20 @@ class ZebrafishSim(SimBase):
             r = self._move_rng
             self._gaze = (self._next_gaze, self._gaze_angle(self._next_gaze), r.uniform(-0.17, 0.17) * self._mobility)
             self._next_gaze += 2.0 + r.exponential(6.0)
+        beats = self._cardiac_freq * dt * self._rubato()
         if blood:
-            self._advance_blood(dt)
+            self._advance_blood(dt, beats)
         else:
-            self._phase += self._cardiac_freq * dt
+            self._phase += beats
 
-    def _advance_blood(self, dt: float):
+    def _rubato(self) -> float:
+        """Beat-to-beat variability: no living heart is a metronome."""
+        t, w = self._time, self._wander
+        return 1.0 + 0.020 * np.sin(0.63 * t + w[2]) + 0.016 * np.sin(1.71 * t + w[5]) + 0.012 * np.sin(4.3 * t + w[0])
+
+    def _advance_blood(self, dt: float, beats: float):
         p0 = self._phase
-        self._phase += self._cardiac_freq * dt
+        self._phase += beats
         path = self._heart.lumen_path(self._heart_state())
         d = np.r_[0.0, np.cumsum(np.hypot(*np.diff(path[:, :2], axis=0).T))]
         s = np.linspace(0.0, d[-1], 40)
@@ -287,10 +293,10 @@ class ZebrafishSim(SimBase):
         if 0.0 < u < 2.4:
             env = np.sin(np.pi * min(u / 0.5, 1.0) / 2.0) ** 2 * np.exp(-u / 0.55) * (1.0 - (u / 2.4) ** 2) ** 2
             swing = amp * env * np.sin(2 * np.pi * u / 0.72)
-            p[op.D_TAIL] = 9.0 * sign * swing
-            p[op.D_TAIL2] = 4.0 * sign * amp * env * np.sin(2 * np.pi * u / 0.72 - 1.3)
-            p[op.D_SHORT] = 14.0 * swing * swing
-            p[op.D_DX] += 1.6 * swing
+            p[op.D_TAIL] = 15.0 * sign * swing
+            p[op.D_TAIL2] = 6.5 * sign * amp * env * np.sin(2 * np.pi * u / 0.72 - 1.3)
+            p[op.D_SHORT] = 16.0 * swing * swing
+            p[op.D_DX] += 2.0 * swing
         # Gulping comes and goes in bouts
         bout = np.clip(0.55 + 0.9 * np.sin(0.23 * t + w[1]) * np.sin(0.071 * t + w[2]), 0.0, 1.0)
         p[op.D_JAW] = 1.9 * m * bout * (0.5 - 0.5 * np.cos(2 * np.pi * self._gulp_phase))
