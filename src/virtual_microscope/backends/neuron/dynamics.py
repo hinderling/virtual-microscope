@@ -187,12 +187,13 @@ def carry(x, y, s, c, amp, bx, by):
 
 
 @njit(cache=True, fastmath=True)
-def relax_neurites(dx, dy, x, y, stiff, c0, c1, kind, parent, sway, nx, ny, ph1, ph2, t, bodies, n_sub, h):
+def relax_neurites(dx, dy, x, y, stiff, c0, c1, kind, parent, sway, nx, ny, sway_ph, t, bodies, n_sub, h):
     """Overdamped elastic strands: adhesion, tension, a little flow, and contact.
 
     ``dx, dy`` displacement from the attached rest position, ``x, y`` that rest position
     (already moved with the carpet).  Bodies (crawling cells, growth cones) push strands out
     of their way; tension spreads the deflection along the strand and pulls it back later.
+    ``sway_ph`` holds sine and cosine of the two phases of the thermal sway of every node.
     """
     for _ in range(n_sub):
         for c in range(c0.shape[0]):
@@ -203,12 +204,13 @@ def relax_neurites(dx, dy, x, y, stiff, c0, c1, kind, parent, sway, nx, ny, ph1,
                 dx[a], dy[a] = dx[p], dy[p]
             elif p == -1:
                 dx[a] = dy[a] = 0.0
-            w1, w2 = 0.35 + 0.05 * (c % 7), 0.21 + 0.03 * (c % 11)
+            w1, w2 = (0.35 + 0.05 * (c % 7)) * t, (0.21 + 0.03 * (c % 11)) * t
+            s1, k1, s2, k2 = math.sin(w1), math.cos(w1), math.sin(w2), math.cos(w2)
             lx, ly = dx[a], dy[a]
             for i in range(a if p == -2 else a + 1, b):
                 hx, hy = dx[i], dy[i]
                 rx, ry = (dx[i + 1], dy[i + 1]) if i + 1 < b else (hx, hy)
-                f = sway[i] * (math.sin(w1 * t + ph1[i]) + math.sin(w2 * t + ph2[i]))
+                f = sway[i] * (s1 * sway_ph[i, 1] + k1 * sway_ph[i, 0] + s2 * sway_ph[i, 3] + k2 * sway_ph[i, 2])
                 gx = tension * (lx + rx - 2.0 * hx) - stiff[i] * hx + f * nx[i]
                 gy = tension * (ly + ry - 2.0 * hy) - stiff[i] * hy + f * ny[i]
                 for q in range(bodies.shape[0]):

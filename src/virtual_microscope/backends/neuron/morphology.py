@@ -159,7 +159,7 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
             x += ds * math.cos(th)
             y += ds * math.sin(th)
             theta[c] = th
-            target[c] = max(0.40, target[c] * math.exp(-ds / 190.0))
+            target[c] = max(0.50, target[c] * math.exp(-ds / 230.0))
             ease = 0.13 if order[c] == 0 else 0.30
             X[c, k + 1], Y[c, k + 1] = x, y
             R[c, k + 1] = R[c, k] + ease * (target[c] - R[c, k])
@@ -171,8 +171,8 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
                 active[c] = False
                 continue
 
-            p = pb[c] * math.exp(-S[c, k] / 260.0) * ds
-            if since[c] > 12.0 and S[c, k] > sr[ci] + 9.0 and target[c] > 0.52 and nc < max_chains and budget[c] > 22.0 and rng.random() < p:
+            p = 1.35 * pb[c] * math.exp(-S[c, k] / 330.0) * ds
+            if since[c] > 12.0 and S[c, k] > sr[ci] + 9.0 and target[c] > 0.55 and nc < max_chains and budget[c] > 22.0 and rng.random() < p:
                 share = 0.30 + 0.22 * rng.random()
                 side = 1.0 if rng.random() < 0.5 else -1.0
                 spread = 0.62 + 0.42 * rng.random()
@@ -182,14 +182,14 @@ def _grow_dendrites(rng, sx, sy, sr, p_cell, p_ang, p_rad, p_budget, p_branch, l
                 par_c[m], par_k[m] = c, k + 1
                 theta[m] = th + side * spread * (1.0 - 0.6 * share)
                 theta[c] = th - side * spread * share * 0.85
-                target[m] = max(0.42, target[c] * share ** (2.0 / 3.0) * 1.08)
-                target[c] = max(0.42, target[c] * (1.0 - share) ** (2.0 / 3.0) * 1.04)
+                target[m] = max(0.52, target[c] * share ** (2.0 / 3.0) * 1.08)
+                target[c] = max(0.52, target[c] * (1.0 - share) ** (2.0 / 3.0) * 1.04)
                 X[m, 0], Y[m, 0] = x, y
                 R[m, 0] = target[m] * 1.15
                 S[m, 0] = S[c, k + 1]
                 n[m] = 1
                 order[m] = order[c] + 1
-                budget[m] = budget[c] * (0.55 + 0.5 * rng.random())
+                budget[m] = budget[c] * (0.65 + 0.5 * rng.random())
                 pb[m] = pb[c] * 0.92
                 since[c] = since[m] = 0.0
                 # Both daughters bend back towards the old direction, never quite straight

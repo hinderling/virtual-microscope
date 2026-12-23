@@ -48,7 +48,7 @@ _DEEP = 17.0
 _PSF = {10: 0.72, 20: 0.42, 40: 0.23, 100: 0.155}
 _DEFOCUS = {10: 0.07, 20: 0.20, 40: 0.33, 100: 0.42}
 # Exposure is usually shorter at 10x than what the thin branches need at 100x
-_GAIN = {10: 1.75, 20: 1.70, 40: 1.50, 100: 1.45}
+_GAIN = {10: 1.45, 20: 1.22, 40: 1.22, 100: 1.22}
 _Z_CARPET = -1.5
 # Cell bodies are spread: thickness at the centre / radius
 _FLAT = 0.66
@@ -169,8 +169,8 @@ class NeuronSim(SimBase):
         self._sway = np.where(is_ax, 0.085 * free, 0.05)
         pr = np.random.default_rng(self._seed + 21)
         ph = pr.uniform(0, 2 * np.pi, (2, len(net.c0)))[:, chain_of]
-        self._ph1 = ph[0] + net.arc / 21.0
-        self._ph2 = ph[1] - net.arc / 33.0
+        a1, a2 = ph[0] + net.arc / 21.0, ph[1] - net.arc / 33.0
+        self._sway_ph = np.stack([np.sin(a1), np.cos(a1), np.sin(a2), np.cos(a2)], 1)
         # Slow creep of the carpet: a handful of long waves with wandering amplitudes
         k = 2 * np.pi / pr.uniform(260.0, 620.0, 5)
         a = pr.uniform(0, 2 * np.pi, 5)
@@ -181,7 +181,7 @@ class NeuronSim(SimBase):
 
         # Brightness of the fill differs strongly between cells
         expr = np.exp(pr.normal(0.0, 0.33, self._n_all))
-        self._expr = np.clip(expr, 0.60, 1.55)
+        self._expr = np.clip(expr, 0.65, 1.30)
         self._expr[n:] *= 0.8
         ax_expr = np.exp(pr.normal(-0.2, 0.45, len(net.c0)))
         self._chain_expr = np.where(net.cell >= 0, self._expr[net.cell], ax_expr)
@@ -579,7 +579,7 @@ class NeuronSim(SimBase):
             self._org_noise.step(h * tf)
             dyn.carry(net.x, net.y, *self._modes, self._wave_amp.value, self._bx, self._by)
             dyn.relax_neurites(self._dx, self._dy, self._bx, self._by, net.stiff, net.c0, net.c1, net.kind, net.parent,
-                               self._sway, self._nx, self._ny, self._ph1, self._ph2, self._bio_time,
+                               self._sway, self._nx, self._ny, self._sway_ph, self._bio_time,
                                self._microglia.bodies(), 2, 0.5 * h)
         if n:
             dyn.transport(self._ves_rng, n, tf, self._track_len, v["track"], v["s"], v["v"], v["way"],
@@ -790,6 +790,8 @@ class NeuronSim(SimBase):
     def _ribbons(self, view, buf, x, y, r, value, z, c0, c1, e0=None, e1=None, arc=None, tex=0.0, merge=False, off=(0, 0), first=0):
         X, Y = self._px(view, x, y)
         n = len(X)
+        if view["S"] < 1.5:                                  # the streaks are finer than a pixel
+            tex = 0.0
         wa, wb = self._boil_weights(17.0)
         b = np.broadcast_to(np.asarray(self._blur(view, z), np.float64), (n,)).copy()
         rs.draw_ribbons(buf, X - off[0], Y - off[1], np.asarray(r, np.float64),
