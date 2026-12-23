@@ -193,7 +193,7 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
                     fib = tex(fibre, fx, fy)
                     bulge = np.sqrt(max(0.0, 4.0 * f * (1.0 - f)))
                     tone = 0.10 * tex(cloud, seg * 131.0, 9.0)
-                    val = 0.70 * bulge - 0.20 * np.exp(-(dist / 0.95) ** 2) + 0.125 * fib * min(1.0, dist / 1.2) + tone
+                    val = 0.70 * bulge - 0.20 * np.exp(-(dist / 0.95) ** 2) + 0.155 * fib * min(1.0, dist / 1.2) + tone
                     # the horizontal septum splits each segment into a dorsal and a ventral half
                     val -= 0.16 * np.exp(-(rel / 0.8) ** 2)
                     if side == 0:
@@ -213,8 +213,8 @@ def _paint_trunk(pn, pm, pf, tan, xan, dorsal, ventral, axis, noto, cord, belly,
             # Dense small cells of brain, head mesenchyme and pharynx
             head = 1.0 - sstep(214.0, 262.0, x + 0.3 * rel)
             if head > 0.0:
-                pm[iy, ix] += head * 0.17 * (0.5 - tex(near, x * 11.0 + 5.0, y * 11.0))
-                pn[iy, ix] += head * 0.10 * (0.5 - tex(near, x * 8.0 + 300.0, y * 8.0 + 100.0))
+                pm[iy, ix] += head * 0.30 * (0.5 - tex(near, x * 11.0 + 5.0, y * 11.0))
+                pn[iy, ix] += head * 0.15 * (0.5 - tex(near, x * 8.0 + 300.0, y * 8.0 + 100.0))
                 pm[iy, ix] += head * 0.34 * tex(mid, x * 1.4, y * 1.4)
                 haze += head * (0.20 + 0.07 * tex(cloud, x * 3.1, y * 3.1))
             tan[iy, ix] += haze * cover * (1.0 - 0.62 * throat)
@@ -497,6 +497,7 @@ def _paint_fin_cells(p: Painter, c: Curves):
 
 def _paint_head(p: Painter, c: Curves):
     """Brain lobes, nose, ear, jaw and gill arches."""
+    before = [q.copy() for q in (p.pn, p.pm, p.tan)]
     # Brain: forebrain, optic tectum, cerebellum, hindbrain. Lobes press against each other.
     for a in ((127, 217, 15, 11, -35, 1.3), (143, 206, 15, 11, -12, 1.2), (171, 203, 23, 14.5, 6, 1.8),
               (198, 206, 9, 12.5, 14, 1.3), (222, 213, 25, 12.5, 9, 1.5), (247, 221, 20, 9.5, 10, 1.0)):
@@ -544,6 +545,12 @@ def _paint_head(p: Painter, c: Curves):
     # Mouth: a narrow dark cleft that runs back below the eye
     p.tube(p.pm, catmull_rom([[99.5, 255.5, 1.3], [108, 257.5, 1.1], [118, 260.5, 0.8], [128, 262.5, 0.4]]), -1.3)
     p.tube(p.tan, catmull_rom([[100, 255.5, 1.1], [108, 257.5, 0.9], [120, 261, 0.5]]), 0.18)
+    # Everything above lies under the skin, whatever the body curve of this animal is
+    yy = Y0 + np.arange(H, dtype=np.float32)[:, None] / S
+    inside = np.clip((yy - c.dorsal - 1.0) / 3.5, 0, 1) * np.clip((c.ventral - 0.5 - yy) / 3.0, 0, 1)
+    inside = (inside * inside * (3 - 2 * inside)).astype(np.float32)
+    for q, old in zip((p.pn, p.pm, p.tan), before):
+        q[:] = old + (q - old) * inside
 
 
 def _paint_viscera(p: Painter, c: Curves):

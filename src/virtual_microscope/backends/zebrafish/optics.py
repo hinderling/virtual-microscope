@@ -202,7 +202,7 @@ def sample_light(phi, ink, tops, level, rx, ry, scale, thr, churn,
             if detail > 0.0 and q0 > 0.03:
                 # beyond the atlas resolution: cytoplasmic grain that shimmers (Brownian motion)
                 g = tex(fine, x * 5.5 + churn, y * 5.5 + 31.0) + tex(fine, x * 5.5 + 200.0, y * 5.5 - churn)
-                pm[iy, ix] += detail * 0.016 * g
+                pm[iy, ix] += detail * 0.026 * g
             mid[iy, ix, 0] = q0
             mid[iy, ix, 1] = q1
             mid[iy, ix, 2] = q6
@@ -275,9 +275,9 @@ def shade(pn, pm, pf, near, mid, far, scat, dn, dm, df, scale, light, out):
             irid = near[iy, ix, 1]
             od += 0.35 * irid
             sheen = irid * light[iy, ix]
-            out[iy, ix, 0] = 232.0 * t * np.exp(-(0.40 * tan + 0.70 * yolk + 0.02 * xan + 0.17 * blood + 0.84 * od)) + 25.0 * sheen
-            out[iy, ix, 1] = 225.0 * t * np.exp(-(0.50 * tan + 0.92 * yolk + 0.05 * xan + 0.50 * blood + 1.00 * od)) + 29.0 * sheen
-            out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.38 * yolk + 0.34 * xan + 0.68 * blood + 1.18 * od)) + 31.0 * sheen
+            out[iy, ix, 0] = 232.0 * t * np.exp(-(0.40 * tan + 0.70 * yolk + 0.02 * xan + 0.17 * blood + 0.84 * od)) + 15.0 * sheen
+            out[iy, ix, 1] = 225.0 * t * np.exp(-(0.50 * tan + 0.92 * yolk + 0.05 * xan + 0.50 * blood + 1.00 * od)) + 17.0 * sheen
+            out[iy, ix, 2] = 210.0 * t * np.exp(-(0.68 * tan + 1.38 * yolk + 0.34 * xan + 0.68 * blood + 1.18 * od)) + 18.0 * sheen
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
