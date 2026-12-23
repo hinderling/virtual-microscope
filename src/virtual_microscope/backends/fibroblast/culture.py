@@ -1232,7 +1232,14 @@ def _fibres_step(c, fa, fib, fnode, env, near, dirs, ox, oy, h, rs):
                     else:
                         lost1 = True
                     continue
-                f[F_X0 + 2 * end], f[F_Y0 + 2 * end] = fa[a, A_X], fa[a, A_Y]
+                gx, gy = fa[a, A_X] - f[F_X0 + 2 * end], fa[a, A_Y] - f[F_Y0 + 2 * end]
+                if f[F_OFF] > 0.0 and c[ROUND] < 0.02:
+                    # Once it has let go, a slipping anchor shortens the fibre but does not swivel it
+                    ux, uy = f[F_X1] - f[F_X0], f[F_Y1] - f[F_Y0]
+                    along = (gx * ux + gy * uy) / (ux * ux + uy * uy + 1e-9)
+                    gx, gy = along * ux, along * uy
+                f[F_X0 + 2 * end] += gx
+                f[F_Y0 + 2 * end] += gy
                 hold = _step01(fa[a, A_S] / 0.22)
                 goal *= hold
                 if fa[a, A_OFF] > 0.0 and fa[a, A_S] < 0.45 * fa[a, A_PEAK]:
