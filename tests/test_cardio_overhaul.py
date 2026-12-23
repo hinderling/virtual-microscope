@@ -60,15 +60,36 @@ def test_beats_at_the_requested_rate_with_fast_rise_and_slow_decay():
     assert ca.min() < 0.12, "calcium never returns to rest between beats"
 
 
+def _syncytium(sim):
+    """Cells the activation can reach from a pacemaker through myocyte-myocyte contacts."""
+    cm, ptr, nbr = sim._is_myocyte, sim._ptr, sim._nbr
+    seen = np.zeros(sim.n_cells, bool)
+    stack = [int(c) for c in sim._pacemaker_cells]
+    for c in stack:
+        seen[c] = True
+    while stack:
+        c = stack.pop()
+        for q in nbr[ptr[c]:ptr[c + 1]]:
+            if cm[q] and not seen[q]:
+                seen[q] = True
+                stack.append(int(q))
+    return seen
+
+
 def test_single_cell_transient_rises_fast_and_decays_slowly():
     """Calcium in one cell shoots up and then trickles back, as the SR refills."""
     sim = _sim(seed=0, arrhythmia_fraction=0.0, normal_freq=1.0)
     cell = int(sim._pacemaker_cells[0])
     ca = _trace(sim, 500, 0.01, lambda s: float(s._state[cell, phys.CA]))
     k = int(np.argmax(ca[100:400])) + 100
-    up = int(np.argmax(ca[k::-1] < 0.1 * ca[k]))               # frames from 10 % up to the peak
-    down = int(np.argmax(ca[k:] < 0.1 * ca[k]))                # frames from the peak back to 10 %
-    # hiPSC-CM: ~0.15-0.25 s to the peak, then a slow SERCA-driven decay
+    # Levels are taken over this beat's own swing: a leaky cell never empties completely.
+    base = float(ca[k - 80:k].min())
+    amp = ca[k] - base
+    up = int(np.argmax(ca[k::-1] < base + 0.1 * amp))          # frames from 10 % up to the peak
+    down = int(np.argmax(ca[k:] < base + 0.2 * amp))           # frames from the peak back to 20 %
+    # hiPSC-CM: ~0.15-0.25 s to the peak, then a slow SERCA-driven decay that is still
+    # running when the next beat arrives, so it is measured down to 20 % of the swing.
+    assert amp > 0.2, "the cell barely has a transient"
     assert 0.05 < up * 0.01 < 0.25, f"upstroke takes {up * 10:.0f} ms"
     assert down > 2.0 * up, f"decay ({down * 10:.0f} ms) is not slower than the rise ({up * 10:.0f} ms)"
 
@@ -80,9 +101,17 @@ def test_wave_travels_across_the_dish_and_sweeps_every_coupled_cell():
     _diastole(sim)
     ca = _trace(sim, 150, 0.01, lambda s: s._cell_intensities.copy())
     cm = sim._is_myocyte
-    first = np.where(ca[:, cm].max(0) > 0.3, np.argmax(ca[:, cm] > 0.3, axis=0), -1)
-    assert (first < 0).mean() < 0.02, "part of the coupled layer never activates"
-    spread = (first.max() - first.min()) * 0.01
+    # The indicator still carries a tail from the beat before, so a cell counts as
+    # activated at its first steep rise, not when it crosses a fixed level.
+    rise = np.diff(ca[:, cm], axis=0)
+    first = np.where(rise.max(0) > 0.02, np.argmax(rise > 0.02, axis=0), -1)
+    # Every myocyte the wave can reach through myocyte-to-myocyte contacts has to fire.
+    # A few cells are walled in by stromal cells, as they are in a real culture; those
+    # islands are allowed to sit out, but they must stay a small minority.
+    linked = _syncytium(sim)[cm]
+    assert linked.mean() > 0.9, f"only {100 * linked.mean():.0f} % of myocytes are coupled"
+    assert not (linked & (first < 0)).any(), "part of the coupled layer never activates"
+    spread = (first.max() - first[first >= 0].min()) * 0.01
     assert 0.08 < spread < 0.8, f"activation spread {spread:.3f} s is not a travelling wave"
     # Whichever cell goes first -- the pacemaker, or a leaky cell that beat it to it --
     # the rest follow in order of their distance from it, the far side last.
@@ -350,7 +379,7 @@ def test_stability_and_bounds_over_a_long_run():
         ca.append(sim.get_mean_calcium())
         disp.append(sim.get_ground_truth()["max_displacement_um"])
     assert max(ca[150:]) > 0.3 and min(ca[150:]) < 0.15
-    assert 1.2 < max(disp[150:]) < 12.0
+    assert 1.2 < max(disp[150:]) < 16.0
 
 
 def test_every_channel_and_objective_renders_sensibly():
@@ -462,3 +491,91 @@ def test_a_student_can_segment_the_cells_and_hit_the_ground_truth():
     assert covered.mean() > 0.88, "the bright signal is not where the cells are"
     inside = mask[truth > 0]
     assert inside.mean() > 0.75, "cells are missing from the thresholded image"
+
+
+def _striation_period(img, mask, theta, px_um, lo=1.4, hi=2.8):
+    """Spacing of the striation along a cell's axis, and how far it stands above the rest.
+
+    The crop is turned so the cell's long axis is horizontal, high-pass filtered to drop
+    everything coarser than a few sarcomeres, and the rows that carry the most power in
+    the sarcomere band are averaged -- a cell is striated in patches, not all over.
+    """
+    h, w = img.shape
+    rot = cv2.getRotationMatrix2D((w / 2, h / 2), np.degrees(theta), 1.0)
+    im = cv2.warpAffine(img.astype(np.float32), rot, (w, h), flags=cv2.INTER_LINEAR)
+    mk = cv2.warpAffine(mask.astype(np.float32), rot, (w, h), flags=cv2.INTER_NEAREST) > 0.5
+    im = (im - cv2.GaussianBlur(im, (0, 0), 1.1 / px_um)) * mk
+    ys, xs = np.nonzero(mk)
+    strip = im[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    n = strip.shape[1]
+    spec = np.abs(np.fft.rfft(strip * np.hanning(n), axis=1))
+    freq = np.fft.rfftfreq(n, d=px_um)
+    band = np.flatnonzero((freq > 1.0 / hi) & (freq < 1.0 / lo))
+    rows = np.argsort(spec[:, band].sum(1))[-max(8, int(0.4 * strip.shape[0])):]
+    spec = spec[rows].mean(0)
+    k = band[np.argmax(spec[band])]
+    a, b, c = spec[k - 1], spec[k], spec[k + 1]
+    sub = 0.5 * (a - c) / (a - 2.0 * b + c) if a - 2.0 * b + c else 0.0
+    wide = np.flatnonzero((freq > 1 / 6.0) & (freq < 1 / 0.9))
+    return 1.0 / ((k + sub) * freq[1]), b / np.median(spec[wide])
+
+
+def test_a_mature_cell_is_striated_at_40x_and_the_striation_shortens_in_the_beat():
+    """Myofibrils of a mature cell show up as rows that close up as the cell contracts."""
+    core, sim = setup_cardio(seed=42)
+    _stop_live_engine()
+    sim.auto_step = False
+    cells = sim._tissue["cells"]
+    pick = int(np.argmax(np.where(cells["kind"] == 0, cells["fibrils"] * np.sqrt(cells["area"]), 0.0)))
+    core.setXYPosition(float(cells["cx"][pick] - 256.0), float(cells["cy"][pick] - 256.0))
+    core.waitForDevice(core.getXYStageDevice())
+    core.setProperty("Objective", "Label", "40x")       # 0.25 um per pixel
+    core.setConfig("Channel", "phase-contrast")
+    sim.step(0.4)
+    _diastole(sim)
+    core.snapImage()
+    rest = np.asarray(core.getImage())
+    slack, sharp = _striation_period(rest, sim.get_label_image() == pick + 1, cells["theta"][pick], 0.25)
+    # Sarcomeres of a relaxed hiPSC-CM sit near 1.8-2.0 um and the rows are the strongest
+    # periodic feature of the cell, not one bump among many.
+    assert 1.6 < slack < 2.4, f"relaxed striation spacing is {slack:.2f} um"
+    assert sharp > 2.5, f"the striation hardly stands out (peak {sharp:.1f} x the median)"
+    peak, shot, mask = -1.0, None, None
+    for _ in range(120):
+        sim.step(0.01)
+        if sim.get_ground_truth()["max_displacement_um"] > peak:
+            peak = sim.get_ground_truth()["max_displacement_um"]
+            core.snapImage()
+            shot, mask = np.asarray(core.getImage()), sim.get_label_image() == pick + 1
+    short, _ = _striation_period(shot, mask, cells["theta"][pick], 0.25)
+    assert short < 0.97 * slack, f"striation spacing {slack:.2f} -> {short:.2f} um does not shorten"
+    assert short > 0.70 * slack, f"striation spacing collapses from {slack:.2f} to {short:.2f} um"
+
+
+def test_stromal_cells_are_quieter_than_myocytes_in_phase():
+    """Fibroblasts are flat and featureless next to the myocytes, not cut-out paper."""
+    inner = {False: [], True: []}
+    for seed in (9, 3):
+        core, sim = setup_cardio(seed=seed)
+        _stop_live_engine()
+        sim.auto_step = False
+        sim.step(0.5)
+        core.setProperty("Objective", "Label", "20x")          # 0.5 um per pixel
+        core.setConfig("Channel", "phase-contrast")
+        core.snapImage()
+        img = np.asarray(core.getImage()).astype(float)
+        labels = sim.get_label_image()
+        for c in np.unique(labels):
+            if c == 0:
+                continue
+            # Judge the interior only: the halo along a border belongs to both cells.
+            far = cv2.distanceTransform((labels == c).astype(np.uint8), cv2.DIST_L2, 3) * 0.5 > 6.0
+            if far.sum() < 200:
+                continue
+            inner[bool(sim._is_myocyte[c - 1])].append((img[far].std(), img[far].mean()))
+    stroma, myo = np.array(inner[False]), np.array(inner[True])
+    assert len(stroma) > 15 and len(myo) > 40
+    assert np.median(stroma[:, 0]) < 0.9 * np.median(myo[:, 0]), (
+        f"stromal texture {np.median(stroma[:, 0]):.1f} is not below myocyte {np.median(myo[:, 0]):.1f}")
+    # and they must not be bright cut-outs either: both kinds sit around the same grey
+    assert abs(np.median(stroma[:, 1]) - np.median(myo[:, 1])) < 14.0

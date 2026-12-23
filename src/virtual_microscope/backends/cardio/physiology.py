@@ -24,7 +24,7 @@ import numpy as np
 from numba import njit
 from scipy import fft as sfft
 
-from .tissue import ATLAS_PX, CM
+from .tissue import CM
 
 # Columns of the state matrix
 U, V, STORE, CA, ACT, FORCE, LAG = range(7)
@@ -176,7 +176,7 @@ class ElasticSheet:
 
     M = 128                 # grid nodes per edge
     PULL = 46.0             # um over which a contraction drags the surroundings along
-    STRESS = 0.34           # active stress / stiffness of a cell of unit strength
+    STRESS = 0.58           # active stress / stiffness of a cell of unit strength
 
     def __init__(self, tissue: dict):
         world, cells = tissue["world"], tissue["cells"]

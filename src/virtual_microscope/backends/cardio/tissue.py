@@ -213,11 +213,11 @@ def layout_cells(n_cells: int, world: float, rng: np.random.Generator) -> dict:
     # Stromal cells cluster (they stream between the myocyte islands)
     score = _sample_grid(stroma_field, cx, cy, world) + rng.normal(0.0, 0.55, n_cells)
     kind = np.full(n_cells, CM, np.int64)
-    kind[np.argsort(-score)[: int(round(0.19 * n_cells))]] = STROMA
+    kind[np.argsort(-score)[: int(round(0.13 * n_cells))]] = STROMA
     is_cm = kind == CM
 
     area = mean_area * np.exp(rng.normal(0.0, 0.42, n_cells))
-    area[~is_cm] *= 1.35
+    area[~is_cm] *= 1.9              # fibroblasts spread far wider than a myocyte
     aspect = np.where(is_cm, 1.5 + rng.gamma(2.0, 1.0, n_cells), 1.8 + rng.gamma(2.0, 1.2, n_cells))
     aspect = np.clip(aspect, 1.3, 7.5)
     scatter = 0.75 - 0.5 * _sample_grid(order, cx, cy, world)
@@ -533,7 +533,7 @@ def make_organelles(cells, lab, depth, nuc, nuclei, world, rng):
     # Myocytes: packed around the nuclear poles, thinning out into rows between the fibrils
     richness = np.concatenate([[0.0], np.exp(rng.normal(0.0, 0.45, n))])[lab]
     w = np.where(kind == CM, (np.exp((nuc + 0.35) / 2.6) + 0.10) * richness, 0.0) * outside
-    count = 74 * int((cells["kind"] == CM).sum())
+    count = 62 * int((cells["kind"] == CM).sum())
     x, y, i, j = _scatter(w, count, world, rng)
     c = lab[i, j]
     size = np.exp(rng.normal(0.0, 0.28, count))
@@ -541,14 +541,14 @@ def make_organelles(cells, lab, depth, nuc, nuclei, world, rng):
                     0.33 * size, theta[c] + rng.normal(0.0, 0.5, count),
                     rng.uniform(0.18, 0.62, count), c - 1)
     # Stroma: few long threads and small vesicles in a very flat cell
-    w = np.where(kind == STROMA, np.exp((nuc + 0.35) / 6.0) + 0.05, 0.0) * outside
-    count = 60 * int((cells["kind"] == STROMA).sum())
+    w = np.where(kind == STROMA, np.exp((nuc + 0.35) / 2.2) + 0.04, 0.0) * outside
+    count = 80 * int((cells["kind"] == STROMA).sum())
     x, y, i, j = _scatter(w, count, world, rng)
     c = lab[i, j]
     thread = rng.random(count) < 0.55
-    strom = _sprites(x, y, rng.normal(0.2, 0.5, count), np.where(thread, rng.uniform(0.5, 1.3, count), 0.32),
-                     np.where(thread, 0.24, 0.30), theta[c] + rng.normal(0.0, 0.45, count),
-                     rng.uniform(0.08, 0.32, count), c - 1)
+    strom = _sprites(x, y, rng.normal(0.2, 0.5, count), np.where(thread, rng.uniform(0.4, 0.9, count), 0.26),
+                     np.where(thread, 0.20, 0.26), theta[c] + rng.normal(0.0, 0.45, count),
+                     rng.uniform(0.14, 0.42, count), c - 1)
     # Lipid droplets: only some cells store fat, a few are full of it
     fatty = np.concatenate([[0.0], np.where(rng.random(n) < 0.22, rng.gamma(1.0, 1.0, n), 0.02)])[lab]
     w = np.exp((nuc + 0.35) / 3.5) * fatty * outside
@@ -562,15 +562,16 @@ def make_organelles(cells, lab, depth, nuc, nuclei, world, rng):
     for k in range(len(nuclei["x"])):
         stroma = cells["kind"][nuclei["cell"][k]] == STROMA
         ct, st = math.cos(nuclei["theta"][k]), math.sin(nuclei["theta"][k])
-        for _ in range(rng.integers(2, 5) if stroma else rng.choice([1, 1, 2, 2, 3])):
+        for _ in range(rng.choice([1, 2, 2, 3]) if stroma else rng.choice([1, 1, 2, 2, 3])):
             rho, ph = 0.6 * math.sqrt(rng.random()), rng.uniform(0, 2 * np.pi)
             u, v = rho * nuclei["a"][k] * math.cos(ph), rho * nuclei["b"][k] * math.sin(ph)
-            s0, z0 = rng.uniform(0.55, 1.05), rng.normal(0.8, 0.9)
-            for _ in range(rng.integers(1, 4)):
+            s0, z0 = (rng.uniform(0.8, 1.3) if stroma else rng.uniform(0.55, 1.05)), rng.normal(0.8, 0.9)
+            for _ in range(1 if stroma else rng.integers(1, 4)):
                 uu, vv = u + 0.7 * s0 * rng.normal(), v + 0.7 * s0 * rng.normal()
                 sg = s0 * rng.uniform(0.6, 1.0)
                 rows.append((nuclei["x"][k] + uu * ct - vv * st, nuclei["y"][k] + uu * st + vv * ct, z0,
-                             sg * rng.uniform(1.0, 1.35), sg, rng.uniform(0, np.pi), rng.uniform(0.20, 0.42)))
+                             sg * rng.uniform(1.0, 1.35), sg, rng.uniform(0, np.pi),
+                             rng.uniform(0.34, 0.55) if stroma else rng.uniform(0.20, 0.42)))
                 owner.append(nuclei["cell"][k])
     a = np.asarray(rows)
     nucleoli = _sprites(*a.T, owner)
@@ -684,8 +685,10 @@ def build_tissue(n_cells: int, world: float, seed: int) -> dict:
     clump = periodic_noise(64, 64 * 34.0 / world, rng)
     cl = _sample_grid(clump, cells["cx"], cells["cy"], world)
     n = n_cells
-    cells["thickness"] = np.where(is_cm, 0.92 * np.exp(rng.normal(0.0, 0.13, n) + 0.13 * cl),
-                                  0.60 * np.exp(rng.normal(0.0, 0.2, n)))
+    # Optical thickness: a myocyte is a ridge of contractile cytoplasm, a stromal cell
+    # a sheet of a few hundred nanometres outside its perinuclear mound.
+    cells["thickness"] = np.where(is_cm, 1.02 * np.exp(rng.normal(0.0, 0.13, n) + 0.13 * cl),
+                                  0.55 * np.exp(rng.normal(0.0, 0.2, n)))
     cells["strength"] = np.where(is_cm, np.exp(rng.normal(0.0, 0.42, n) + 0.35 * cl), 0.0)
     # Only part of a culture is well striated: many cells never get their myofibrils
     # into register, and those stay smooth even at 100x.

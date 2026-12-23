@@ -43,12 +43,12 @@ from .tissue import CM, build_tissue
 # (um per um out of focus), radius of the phase halo (um)
 _OPTICS = {
     10: (0.62, 0.00, 0.60, 0.10, 6.6),
-    20: (0.34, 0.80, 0.95, 0.22, 4.4),
+    20: (0.34, 0.50, 0.95, 0.22, 4.4),
     40: (0.21, 1.00, 1.00, 0.40, 3.0),
     100: (0.12, 1.00, 1.00, 0.80, 2.0),
 }
 
-_PAD_UM = 8.0         # rest-state margin around a frame: more than the largest displacement
+_PAD_UM = 14.0        # rest-state margin around a frame: more than the largest displacement
 _SLACK_PX = 24        # extra margin, so that small stage moves reuse the painted view
 
 _DRUGS = {            # beating rate, conduction, calcium amplitude, force, relaxation, leaky stores
@@ -80,15 +80,17 @@ class _Condenser(TransmittedOpticsEngine):
     """Transmitted light of this microscope: physical phase contrast, imperfect Koehler
     illumination and dirt in the light path (fixed to the frame, not to the dish)."""
 
-    halo_um = 4.4
+    halo_um = 2.6
 
     def __init__(self, seed: int = 0, **kw):
         super().__init__(seed=seed, **kw)
         rng = np.random.default_rng([seed, 5])
-        self._dust = [(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.006, 0.022), rng.uniform(0.015, 0.05))
+        # Dirt on the condenser and on the camera window: it belongs to the microscope,
+        # so it keeps its place in the frame while the stage moves underneath.
+        self._dust = [(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.006, 0.022), rng.uniform(0.02, 0.06))
                       for _ in range(9)]
-        self._specks = [(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.0016, 0.003), rng.uniform(0.05, 0.12))
-                        for _ in range(4)]
+        self._specks = [(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.004, 0.009), rng.uniform(0.08, 0.18))
+                        for _ in range(5)]
         self._tilt = rng.normal(0.0, 0.035, 2)
         self._lamp: dict[tuple[int, int], np.ndarray] = {}
 
@@ -129,13 +131,13 @@ class _RestView:
         self.x0, self.y0 = j0 * px, i0 * px
         t, shape = sim._tissue, (size, size)
         psf, band, fine, _, _ = _OPTICS[mag]
-        self.lab, sec = np.empty(shape, np.int32), np.empty(shape, np.int32)
+        self.lab = np.empty(shape, np.int32)
         dep, nuc = np.empty(shape, np.float32), np.empty(shape, np.float32)
-        render.locate(0, size, self.x0, self.y0, px, t["label"], t["second"], t["depth"], t["nuc"],
-                      self.lab, sec, dep, nuc)
+        render.locate(0, size, self.x0, self.y0, px, t["label"], t["depth"], t["nuc"],
+                      self.lab, dep, nuc)
         opd, dye = np.empty(shape, np.float32), np.empty(shape, np.float32)
         self.axial = np.empty(shape, np.float32)
-        render.paint_layer(0, size, self.x0, self.y0, px, t["world"], band, fine, self.lab, sec, dep, nuc,
+        render.paint_layer(0, size, self.x0, self.y0, px, t["world"], band, fine, self.lab, dep, nuc,
                            sim._cell_table, *render.noise_tiles(), opd, dye, self.axial)
         s = max(0.5, psf / px)
         self.opd = cv2.GaussianBlur(opd, (0, 0), s)

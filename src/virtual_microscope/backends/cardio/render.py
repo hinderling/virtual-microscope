@@ -66,8 +66,8 @@ def _ramp(x, lo, hi):
 # ── The relaxed layer ────────────────────────────────────────────────────────
 
 @njit(nogil=True, cache=True)
-def locate(i0, i1, x0, y0, px, label, second, depth, nuc, lab_out, sec_out, dep_out, nuc_out):
-    """Cell label, neighbour, border distance and nuclear depth for rows ``i0:i1`` of a view.
+def locate(i0, i1, x0, y0, px, label, depth, nuc, lab_out, dep_out, nuc_out):
+    """Cell label, border distance and nuclear depth for rows ``i0:i1`` of a view.
 
     Labels are reconstructed between atlas pixels from the signed border distance, so
     cell edges stay smooth at 100x.
@@ -96,7 +96,6 @@ def locate(i0, i1, x0, y0, px, label, second, depth, nuc, lab_out, sec_out, dep_
                    + w10 * depth[a1, b0] + w11 * depth[a1, b1])
             if l00 == l01 and l00 == l10 and l00 == l11:
                 lab_out[i, j] = l00
-                sec_out[i, j] = second[a0, b0] if second[a0, b0] != l00 else second[a1, b1]
                 dep_out[i, j] = dep
                 continue
             cand[0], cand[1], cand[2], cand[3] = l00, l01, l10, l11
@@ -122,12 +121,11 @@ def locate(i0, i1, x0, y0, px, label, second, depth, nuc, lab_out, sec_out, dep_
                 elif f > fr:
                     runner, fr = c, f
             lab_out[i, j] = best
-            sec_out[i, j] = runner
             dep_out[i, j] = fb if fb > 0.0 else 0.0
 
 
 @njit(nogil=True, cache=True)
-def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, sec, dep, nuc, cells, tile1, tile2,
+def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, dep, nuc, cells, tile1, tile2,
                 opd, dye, axial):
     """Optical path (rad), dye density and position along the cell for the relaxed layer.
 
@@ -162,55 +160,72 @@ def paint_layer(i0, i1, x0, y0, px, world, band, fine, lab, sec, dep, nuc, cells
             # Fibrils do not run straight: they fan out and bend around the nucleus
             bend_a = _tile(tile1, dx / 24.0 + seed, dy / 24.0)
             bend_b = _tile(tile2, dx / 26.0, dy / 26.0 + seed)
-            a += 2.6 * bend_a
+            a += 1.5 * bend_a
             b += 3.4 * bend_b
             nd = nuc[i, j]
             around = math.exp(-(nd / 7.0) ** 2) * (0.75 + 0.5 * _tile(tile1, dx / 7.0 + seed, dy / 7.0)) \
                 if nd < 0.0 else 1.0
             grain = _tile(tile1, dx / 1.3, dy / 1.3 + seed) + 0.75 * _tile(tile2, dx / 0.55 + seed, dy / 0.55)
             lump = _tile(tile2, dx / 9.0 + seed, dy / 9.0)
-            along = _tile(tile2, 4 * x * unit, 4 * y * unit)      # varies along the border
+            along = _tile(tile2, x * unit, y * unit)      # how a border changes along itself
             inside = _ramp(nd, -0.25, 0.75)
             if q[0] == CM:
-                # Contact quality changes along a border: sealed here, a cleft there
-                open_ = _ramp(along, -0.7, 1.9)
+                # A border can be sealed, stand open as a cleft, or the two cells can lie
+                # over each other — a bright line, no line at all, or a dark ridge.
+                open_ = _ramp(along, -0.2, 1.8)
+                over = _ramp(-along, 0.1, 1.5)
                 width = 0.75 + 0.9 * open_
                 body = q[5] * (1.0 + 0.16 * lump)
-                groove = (0.06 + 0.60 * open_ * open_) * math.exp(-(d / width) ** 2)
+                groove = (0.05 + 0.60 * open_ * open_) * math.exp(-(d / width) ** 2)
                 body *= (1.0 - groove) * (1.0 - 0.22 * math.exp(-d / 3.2))
-                # Myofibrils: bundles that run along the cell, each a row of sarcomeres.
-                # Neighbouring bundles are nearly, not exactly, in register.
+                body *= 1.0 + 0.40 * over * math.exp(-(d / 1.9) ** 2)
+                # Myofibrils: bundles along the cell, of unequal width and contrast, each a
+                # row of sarcomeres that runs out and picks up again further on.  Neighbouring
+                # rows are nearly, not exactly, in register.
                 streak = _tile(tile1, a / 17.0 + seed, b / 2.6)
-                bundle = _ramp(_tile(tile2, a / 26.0, b / 5.0 + seed), -1.4, 0.6)
+                bundle = _ramp(_tile(tile2, a / 30.0, b / 3.2 + seed), -0.35, 0.95)
                 cover = q[6] * bundle * _ramp(d, 0.6, 3.2) * (1.0 - 0.9 * inside)
                 shift = 0.55 * _tile(tile2, a / 40.0 + seed, b / 7.0)
-                # A row of sarcomeres runs out and picks up again further along
-                run = _ramp(_tile(tile1, a / 11.0, b / 6.0 + seed), -1.3, 1.0)
+                run = 0.35 + 0.65 * _ramp(_tile(tile1, a / 11.0, b / 6.0 + seed), -1.3, 1.0)
                 z = run * math.cos(6.2831853 * a / q[7] + shift)
-                opd_v = (body + 0.16 * around
-                         + cover * (0.07 * fine * streak + 0.125 * band * z * (0.6 + 0.4 * _ramp(streak, -0.5, 1.0)))
-                         + 0.045 * fine * grain)
-                # The nucleus displaces the dense contractile cytoplasm
+                # Mitochondria lie in rows in the grooves between the bundles
+                tween = q[6] * (1.0 - bundle) * _ramp(d, 0.6, 3.2) * (1.0 - 0.9 * inside)
+                opd_v = (body + 0.18 * around
+                         + cover * (0.07 * fine * streak + 0.30 * band * z * (0.6 + 0.4 * _ramp(streak, -0.5, 1.0)))
+                         + 0.055 * fine * grain + 0.085 * fine * tween * grain)
                 # The nucleus is less dense than the contractile cytoplasm but bulges a little;
                 # only its envelope stands out as a thin line.
-                opd_v += -0.17 * inside + 0.13 * math.exp(-(nd / 0.30) ** 2) + 0.05 * inside * fine * grain
+                opd_v += -0.17 * inside + 0.13 * math.exp(-(nd / 0.30) ** 2) + 0.022 * inside * fine * grain
                 # Cytosolic dye: the cell is a wedge, thin at the rim, piled up around the
                 # nucleus, and kept out of the nucleus and the myofibrils themselves.
                 soft = _ramp(nd, -1.3, 1.5)
-                dens = body / 0.92 * (1.0 - 0.45 * soft) * (1.0 - 0.33 * math.exp(-d / 1.4))
+                dens = body / 1.02 * (1.0 - 0.45 * soft) * (1.0 - 0.33 * math.exp(-d / 1.4))
                 dens *= 1.0 + 0.16 * lump + cover * (0.12 * fine * streak - 0.115 * band * z) \
                     + 0.10 * fine * grain
                 dens += 0.22 * around * (1.0 - soft)
             else:
-                # Flat stromal cell: thin lamella, a few stress fibres, bulging nucleus
-                open_ = _ramp(along, -0.4, 1.6)
-                body = q[5] * (1.0 - math.exp(-(d + 0.35) / 2.4)) * (1.0 + 0.22 * lump)
-                body += 0.13 * open_ * math.exp(-((d - 0.9) / 0.8) ** 2)
+                # A stromal cell is a wide sheet a few hundred nanometres thick that thins
+                # out and ruffles at its margin, slipping under its neighbours, with a mound
+                # of organelles over the nucleus and a few stress fibres.  There is almost
+                # nothing there for a phase plate — which is why the fibroblasts of a
+                # culture are its quiet part, and the nucleus all one really sees of them.
+                ruffle = 4.6 * _tile(tile1, 1.2 * x * unit + seed, 1.2 * y * unit)
+                dd = d + ruffle
+                lam = 1.0 - math.exp(-dd / 11.0) if dd > 0.0 else 0.0
+                body = q[5] * lam * (1.0 + 0.30 * lump)
+                body += 0.05 * _ramp(along, 0.3, 1.9) * math.exp(-((d - 1.2) / 1.2) ** 2)
+                # Where the lamella has already thinned out, the neighbouring myocyte lies
+                # over the stromal cell: the light passes through both, so the margin
+                # fades away instead of ending in a bright line.
+                body += 0.62 * (1.0 - lam) * math.exp(-d / 4.0)
+                mound = _ramp(nd, -3.6, 1.0)
                 cable = _ramp(_tile(tile1, a / 45.0 + seed, b / 1.5), 1.0, 2.1) * _ramp(d, 0.4, 2.0)
-                opd_v = body + 0.13 * fine * cable + 0.035 * fine * grain
-                opd_v += 0.14 * around + 0.05 * inside + 0.10 * math.exp(-(nd / 0.35) ** 2) \
-                    + 0.05 * inside * fine * grain
-                dens = body / 0.75 * (1.0 + 0.10 * lump) + 0.5 * around - 0.10 * _ramp(nd, -1.3, 1.5)
+                opd_v = body + 0.22 * fine * cable * lam + 0.038 * fine * grain * lam
+                # The nucleus itself is smooth and a little less dense than the mound of
+                # organelles heaped around it, with a thin rim and one to three nucleoli.
+                opd_v += 0.44 * mound - 0.12 * inside + 0.10 * math.exp(-(nd / 0.35) ** 2) \
+                    + 0.09 * mound * (1.0 - inside) * fine * grain
+                dens = 0.80 * lam * (1.0 + 0.10 * lump) + 0.55 * mound - 0.10 * _ramp(nd, -1.3, 1.5)
             opd[i, j] = opd_v
             dye[i, j] = q[8] * dens if dens > 0.0 else 0.0
 
