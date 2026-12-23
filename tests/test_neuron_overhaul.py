@@ -1,14 +1,16 @@
-"""Comprehensive biophysical, optical, device, and stability tests for the overhauled neuron backend."""
+"""Tests for the neuron backend: activity, motion, optics, devices and speed."""
 
 from __future__ import annotations
 
 import time
+
 import cv2
 import numpy as np
 import pytest
 
 from virtual_microscope import MicroscopeRig
 from virtual_microscope.backends.neuron import BACKEND_INFO, create_sim, setup_neuron
+from virtual_microscope.backends.neuron.morphology import DENDRITE
 import virtual_microscope.engine.simulation_bridge as bridge_mod
 
 
@@ -18,276 +20,382 @@ def _stop_live_engine():
         bridge._engine.stop()
 
 
-def test_bidirectional_vesicular_transport_and_ttx_persistence():
-    """Vesicles traffic bidirectionally with kinesin/dynein run-pause-reversal kinetics
-    and continue moving actively under TTX (Na+ channel block)."""
-    sim = create_sim(n_neurons=8, world_size=512, seed=7)
-
-    # Silence neuronal firing with TTX via Perfusion=Drug so only vesicular transport moves
-    sim.state_devices["Perfusion"] = {"state": 4, "label": "Drug"}
-    for _ in range(8):
-        sim.step(1.0)
-
-    pos0 = sim.get_vesicle_positions()
-    assert len(pos0) >= 48
-    sim.mode = 2
-    syn_before = sim.snap_frame(exposure=50.0, intensity=1.0).astype(np.float32)
-
-    for _ in range(30):
-        sim.step(1.0)
-
-    pos1 = sim.get_vesicle_positions()
-    syn_after = sim.snap_frame(exposure=50.0, intensity=1.0).astype(np.float32)
-
-    displacements = [p1["s"] - p0["s"] for p0, p1 in zip(pos0, pos1)]
-    antero_movers = [d for d in displacements if d > 3.0]
-    retro_movers = [d for d in displacements if d < -3.0]
-    assert len(antero_movers) >= 10, f"Expected >=10 anterograde movers, got {len(antero_movers)}"
-    assert len(retro_movers) >= 10, f"Expected >=10 retrograde movers, got {len(retro_movers)}"
-
-    vt = sim.get_ground_truth()["vesicle_transport"]
-    assert vt["total_pauses"] > 0, "Expected kinesin/dynein stochastic pauses"
-    assert vt["total_reversals"] > 0, "Expected tug-of-war / endpoint reversals"
-
-    # Moving synaptophysin vesicle packets should visibly change the mode-2 image under TTX
-    diff = float(np.mean(np.abs(syn_after - syn_before)))
-    assert diff > 0.5, f"Expected visible vesicle motion in synaptophysin frame, diff={diff:.3f}"
+def _perfuse(sim, label):
+    sim.state_devices["Perfusion"] = {"state": 0, "label": label}
 
 
-def test_slm_chr2_optogenetic_cascade_and_nuclear_exclusion():
-    """Illuminating an excitatory neuron via UniMMCore SLM triggers immediate GCaMP6f firing,
-    downstream postsynaptic cascade, and strictly preserves dark ovoid nuclear exclusion."""
-    core, sim = setup_neuron(n_neurons=8, world_size=512, seed=0)
+def _advance(sim, seconds, dt=0.5):
+    for _ in range(int(round(seconds / dt))):
+        sim.step(dt)
+
+
+# ── Time ─────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("drug", [None, "bicuculline"])
+def test_result_does_not_depend_on_the_step_size(drug):
+    sims = []
+    for dt, n in ((0.1, 80), (1.0, 8), (0.25, 32)):
+        sim = create_sim(seed=3)
+        if drug:
+            sim.apply_drug(drug)
+        for _ in range(n):
+            sim.step(dt)
+        sims.append(sim)
+    ref = sims[0]
+    for sim in sims[1:]:
+        assert sim._fire_log == ref._fire_log
+        np.testing.assert_allclose(sim._x, ref._x, atol=1e-9)
+        np.testing.assert_allclose(sim._ca_levels, ref._ca_levels, atol=1e-9)
+        np.testing.assert_allclose(sim._microglia.x, ref._microglia.x, atol=1e-9)
+        np.testing.assert_allclose([v["s"] for v in sim.get_vesicle_positions()],
+                                   [v["s"] for v in ref.get_vesicle_positions()], atol=0.011)
+
+
+def test_everything_moves_smoothly():
+    """At 10 frames per second no structure jumps, and calcium takes several frames to rise."""
+    sim = create_sim(seed=5)
+    ves = np.array([[v["x"], v["y"]] for v in sim.get_vesicle_positions()])
+    x, y, ca = sim._x.copy(), sim._y.copy(), sim._ca_levels.copy()
+    mg = np.stack([sim._microglia.x, sim._microglia.y], 1)
+    tip = np.array(sim.get_ground_truth()["growth_cones"])
+    top_ca = 0.0
+    for _ in range(200):
+        sim.step(0.1)
+        v = np.array([[p["x"], p["y"]] for p in sim.get_vesicle_positions()])
+        assert np.hypot(*(v - ves).T).max() < 1.6
+        assert np.hypot(sim._x - x, sim._y - y).max() < 0.8
+        m = np.stack([sim._microglia.x, sim._microglia.y], 1)
+        assert np.hypot(*(m - mg).T).max() < 0.8
+        q = np.array(sim.get_ground_truth()["growth_cones"])
+        assert np.hypot(*(q - tip).T).max() < 1.2
+        assert np.abs(sim._ca_levels - ca).max() < 0.45
+        top_ca = max(top_ca, sim._ca_levels.max())
+        ves, x, y, ca, mg, tip = v, sim._x.copy(), sim._y.copy(), sim._ca_levels.copy(), m, q
+    assert top_ca > 0.5
+
+
+def test_images_change_gradually_and_camera_noise_is_all_that_flickers():
+    sim = create_sim(seed=5)
+    for obj in (20, 40):
+        sim.current_objectiv = obj
+        last = None
+        for _ in range(30):
+            sim.step(0.1)
+            phi, _, dense, _ = sim._phase_layers()
+            if last is not None:
+                assert np.abs(phi - last).mean() < 0.02
+            last = phi
+
+
+def test_looking_does_not_advance_the_culture():
+    a, b = create_sim(seed=9), create_sim(seed=9)
+    for k in range(20):
+        a.step(0.3)
+        b.step(0.3)
+        for mode in range(3):
+            b.mode = mode
+            b.snap_frame(exposure=50.0)
+    assert a._fire_log == b._fire_log
+    np.testing.assert_array_equal(a._x, b._x)
+    np.testing.assert_array_equal(a._debris.x, b._debris.x)
+    np.testing.assert_array_equal(a._ves["s"], b._ves["s"])
+
+
+def test_something_happens_soon_after_opening():
+    """A synchronous burst and several single events within the first ten seconds."""
+    for seed in (0, 7, 42):
+        sim = create_sim(seed=seed)
+        together = 0
+        for _ in range(100):
+            sim.step(0.1)
+            together = max(together, int((sim._ca_levels > 0.15).sum()))
+        assert together >= 4
+        assert len(sim._fire_log) >= 6
+
+
+# ── Bodies ───────────────────────────────────────────────────────────────────
+
+
+def test_microglia_go_round_somata_and_push_neurites_aside():
+    pushed = 0.0
+    for seed in (1, 4):
+        sim = create_sim(seed=seed)
+        g = sim._microglia
+        for _ in range(240):
+            sim.step(0.25)
+            d = np.hypot(g.x[:, None] - sim._soma_xy[None, :, 0], g.y[:, None] - sim._soma_xy[None, :, 1])
+            assert np.all(d > 0.8 * sim._soma_r[None, :] + 0.5 * g.r[:, None])
+            for i in range(g.n):
+                near = np.hypot(sim._x - g.x[i], sim._y - g.y[i]) < 1.3 * g.r[i]
+                if near.any():
+                    pushed = max(pushed, float(np.hypot(sim._dx, sim._dy)[near].max()))
+    far = float(np.quantile(np.hypot(sim._dx, sim._dy), 0.9))
+    assert pushed > 2.0 and pushed > 3.0 * far
+
+
+def test_branches_stay_attached():
+    """Side branches and spines follow the neurite they grow from, however it is displaced."""
+    sim = create_sim(seed=2)
+    net = sim._net
+    side = net.parent >= 0
+    a, p = net.c0[side], net.parent[side]
+    rest = np.hypot(net.x[a] - net.x[p], net.y[a] - net.y[p])
+    _advance(sim, 30.0)
+    now = np.hypot(sim._x[a] - sim._x[p], sim._y[a] - sim._y[p])
+    assert np.abs(now - rest).max() < 0.8
+
+
+def test_neurons_differ_and_cover_the_field():
+    sim = create_sim(seed=42)
+    gt = sim.get_ground_truth()
+    r = np.array([c["soma_r"] for c in gt["neurons"]])
+    assert r.max() / r.min() > 1.25
+    assert len({c["type"] for c in gt["neurons"]}) >= 2
+    assert np.ptp([c["dendrite_length"] for c in gt["neurons"]]) > 200.0
+    net = sim._net
+    spiny = {i: np.isin(net.cell[np.searchsorted(net.c0, net.sp_node, side="right") - 1], [i]).sum()
+             / max(1.0, gt["neurons"][i]["dendrite_length"]) for i in range(sim.n_neurons)}
+    inh = [i for i, c in enumerate(gt["neurons"]) if c["inhibitory"]]
+    exc = [i for i, c in enumerate(gt["neurons"]) if not c["inhibitory"]]
+    assert inh and max(spiny[i] for i in inh) < min(spiny[i] for i in exc)      # interneurons are nearly smooth
+
+
+# ── Activity ─────────────────────────────────────────────────────────────────
+
+
+def test_light_on_one_neuron_spreads_through_its_synapses():
+    core, sim = setup_neuron(n_neurons=8, world_size=512, seed=3)
     _stop_live_engine()
-
-    # Zero spontaneous background firing so every spike is cleanly attributable to ChR2 + cascade
-    sim._ca_frequency = 0.0
-    sim._ca_levels[:] = 0.0
-    sim._ca_fire_log.clear()
-    sim._synaptic_queue.clear()
-    sim._v_mem[:] = -65.0
-
+    sim.enable_calcium_activity(frequency=0.0)              # nothing fires on its own
+    sim.step(2.0)
+    before = len(sim._fire_log)
     adj = sim.get_connectivity_ground_truth()["adjacency"]
-    target_idx = next(
-        i for i, n in enumerate(sim.neurons)
-        if not n["inhibitory"] and any(w > 0 for _, w in adj.get(i, []))
-    )
-    expected_posts = [post for post, w in adj[target_idx] if w > 0]
-    assert expected_posts, "Target excitatory neuron should have >=1 excitatory postsynaptic partner"
-
-    tgt = sim.neurons[target_idx]
+    target = next(i for i, n in enumerate(sim.neurons) if not n["inhibitory"] and any(w > 0 for _, w in adj.get(i, [])))
+    posts = [p for p, w in adj[target] if w > 0]
+    tgt = sim.neurons[target]
     mask = np.zeros((512, 512), dtype=np.uint8)
-    cv2.circle(mask, (int(round(tgt["soma_x"])), int(round(tgt["soma_y"]))), 24, 255, -1)
+    cv2.circle(mask, (int(round(tgt["soma_x"])), int(round(tgt["soma_y"]))), 10, 255, -1)
 
     core.setConfig("Channel", "MAP2-GFP")
-    resting_map2 = core.snap().astype(np.float32)
-
-    # Deliver ChR2 blue-light pulse via standard UniMMCore SLM API
+    resting = core.snap().astype(np.float32)
     core.setSLMImage("SLM", mask)
     core.displaySLMImage("SLM")
-    assert sim._ca_levels[target_idx] >= 0.8, "Illuminated neuron must fire immediately"
-
-    firing_map2 = core.snap().astype(np.float32)
-
-    # Verify bright somatic GCaMP6f surge while preserving dark ovoid nuclear exclusion!
-    ncx, ncy = int(round(tgt["nuc_x"])), int(round(tgt["nuc_y"]))
-    nr = tgt["nuc_r"]
-    sr = tgt["soma_r"]
-    yy, xx = np.ogrid[:512, :512]
-    r_nuc = np.hypot(xx - ncx, yy - ncy)
-    nuc_core = r_nuc <= max(2.0, nr * 0.55)
-    peri_ring = (r_nuc >= nr * 0.98) & (r_nuc <= sr * 0.98)
-
-    nuc_mean = float(firing_map2[nuc_core].mean())
-    peri_mean = float(firing_map2[peri_ring].mean())
-    rest_peri = float(resting_map2[peri_ring].mean())
-    assert peri_mean > rest_peri + 12.0, (
-        f"Expected strong GCaMP6f somatic brightening ({peri_mean:.1f} vs resting {rest_peri:.1f})"
-    )
-    assert nuc_mean < peri_mean * 0.72, (
-        f"Nuclear exclusion lost during peak firing: nuc={nuc_mean:.1f}, peri={peri_mean:.1f}"
-    )
-
-    # Clear SLM and advance 2 steps -> downstream connected postsynaptic neuron(s) must fire!
+    levels = []
+    for _ in range(5):
+        sim.step(0.1)
+        levels.append(float(sim._ca_levels[target]))
+    assert levels[0] < levels[1] < levels[2]                 # a rise, not a jump
+    assert max(levels) > 0.45
+    firing = core.snap().astype(np.float32)
     core.setSLMImage("SLM", np.zeros((512, 512), dtype=np.uint8))
     core.displaySLMImage("SLM")
+    sim.step(0.5)
+
+    log = sim._fire_log[before:]
+    assert log[0][1] == target
+    assert any(p in {i for _, i in log} for p in posts)
+
+    yy, xx = np.ogrid[:512, :512]
+    nuc = np.hypot(xx - tgt["nuc_x"], yy - tgt["nuc_y"]) <= 0.55 * tgt["nuc_r"]
+    d = np.hypot(xx - tgt["soma_x"], yy - tgt["soma_y"])
+    ring = (np.hypot(xx - tgt["nuc_x"], yy - tgt["nuc_y"]) >= 1.05 * tgt["nuc_r"]) & (d <= 0.9 * tgt["soma_r"])
+    assert firing[ring].mean() > resting[ring].mean() + 12.0
+    assert firing[nuc].mean() < 0.85 * firing[ring].mean()
+
+
+def test_calcium_runs_into_the_dendrites_and_fades_slowly():
+    sim = create_sim(seed=3)
+    sim.enable_calcium_activity(frequency=0.0)
     sim.step(1.0)
-    sim.step(1.0)
+    mask = np.zeros((512, 512), dtype=np.uint8)
+    n = sim.neurons[0]
+    cv2.circle(mask, (int(n["soma_x"]), int(n["soma_y"])), 6, 255, -1)
+    sim.apply_slm_mask(mask)
+    sim.apply_slm_mask(0 * mask)                             # a flash shorter than one step still counts
+    net = sim._net
+    far = (net.node_cell == 0) & (net.s > 60.0) & (net.s < 160.0)
+    far &= np.repeat(net.kind == DENDRITE, net.c1 - net.c0)
+    soma, tip = [], []
+    for _ in range(40):
+        sim.step(0.05)
+        soma.append(sim._g[0])
+        tip.append(sim._g_node[far].mean())
+    soma, tip = np.array(soma), np.array(tip)
+    half = lambda t: int(np.argmax(t > 0.5 * t.max()))
+    assert half(soma) < half(tip)
+    assert tip.max() < soma.max()
+    peak = int(np.argmax(soma))
+    fall = int(np.argmax(soma[peak:] < 0.5 * soma.max()))
+    assert fall > 1.5 * peak
 
-    fired_ids = {nid for _, nid in sim._ca_fire_log}
-    assert target_idx in fired_ids
-    assert any(p in fired_ids for p in expected_posts), (
-        f"Expected downstream cascade to {expected_posts}, got fired_ids={fired_ids}"
-    )
 
-
-def test_perfusion_ttx_bicuculline_wash_and_temperature():
-    """Verify reversible Perfusion pharmacology (TTX / Bicuculline / Wash / Fix) & Temperature Q10."""
+def test_ttx_bicuculline_wash_fix_and_temperature():
     sim = create_sim(n_neurons=8, world_size=512, seed=11)
+    _advance(sim, 40.0)
+    base = len(sim._spike_log)
+    assert len(sim._fire_log) >= 8
 
-    # 1. Baseline spontaneous firing
-    for _ in range(35):
-        sim.step(1.0)
-    base_fires = len(sim._ca_fire_log)
-    assert base_fires >= 2, f"Expected spontaneous firing at baseline, got {base_fires}"
-
-    # 2. Perfusion=Drug (TTX): silences firing completely after onset while vesicles keep moving
-    sim.state_devices["Perfusion"] = {"state": 4, "label": "Drug"}
-    for _ in range(8):
-        sim.step(1.0)
-    assert sim._drug_name == "ttx"
-    fires_before_ttx_window = len(sim._ca_fire_log)
-    s_before_ttx = [v["s"] for v in sim._transport_vesicles]
-    for _ in range(25):
-        sim.step(1.0)
-    ttx_new_fires = len(sim._ca_fire_log) - fires_before_ttx_window
-    ttx_ves_motion = sum(abs(v["s"] - s0) for v, s0 in zip(sim._transport_vesicles, s_before_ttx))
-    assert ttx_new_fires == 0, f"TTX should silence firing, got {ttx_new_fires} spikes"
-    assert ttx_ves_motion > 100.0, f"Vesicular transport must continue under TTX (moved {ttx_ves_motion:.1f})"
-
-    # 3. Perfusion=Wash: washes out TTX and restores spontaneous firing
-    sim.state_devices["Perfusion"] = {"state": 6, "label": "Wash"}
-    for _ in range(8):
-        sim.step(1.0)
-    assert not sim._drug_active or sim._drug_effect < 0.1
-    fires_before_wash = len(sim._ca_fire_log)
+    # TTX: no spikes, but transport and single synapses go on
+    _perfuse(sim, "Drug")
+    _advance(sim, 8.0)
+    fires = len(sim._spike_log)
+    travel = [v["ds"] for v in sim.get_vesicle_positions()]
+    minis = 0.0
     for _ in range(40):
-        sim.step(1.0)
-    wash_fires = len(sim._ca_fire_log) - fires_before_wash
-    assert wash_fires >= 2, f"Expected recovery of spontaneous firing after washout, got {wash_fires}"
+        sim.step(0.5)
+        minis = max(minis, float(sim._sp_g.max()))
+    assert len(sim._spike_log) == fires
+    assert minis > 0.2
+    assert np.abs(np.subtract([v["ds"] for v in sim.get_vesicle_positions()], travel)).sum() > 300.0
+    assert sim.get_ground_truth()["drug"]["name"] == "ttx"
 
-    # 4. Perfusion=Drug_B (Bicuculline): GABA_A block drives high-rate synchronized network bursts
-    sim.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
-    for _ in range(6):
-        sim.step(1.0)
-    assert sim._drug_name == "bicuculline"
-    fires_before_bic = len(sim._ca_fire_log)
-    max_simultaneous = 0
-    for _ in range(40):
-        sim.step(1.0)
-        n_act = int(np.sum(sim._ca_levels > 0.35))
-        if n_act > max_simultaneous:
-            max_simultaneous = n_act
-    bic_fires = len(sim._ca_fire_log) - fires_before_bic
-    assert bic_fires > wash_fires * 1.5, (
-        f"Bicuculline should boost firing ({bic_fires}) well above baseline ({wash_fires})"
-    )
-    assert max_simultaneous >= 3, (
-        f"Bicuculline should trigger synchronized multi-neuron bursts, max active={max_simultaneous}"
-    )
+    _perfuse(sim, "Wash")
+    _advance(sim, 25.0)
+    fires = len(sim._spike_log)
+    _advance(sim, 40.0)
+    washed = len(sim._spike_log) - fires
+    assert washed > 0.3 * base
 
-    # 5. Perfusion=Fix: freezes spiking and vesicular transport
-    sim.state_devices["Perfusion"] = {"state": 8, "label": "Fix"}
-    s_fix0 = [v["s"] for v in sim._transport_vesicles]
-    f_fix0 = len(sim._ca_fire_log)
-    for _ in range(10):
-        sim.step(1.0)
-    assert len(sim._ca_fire_log) == f_fix0
-    assert all(abs(v["s"] - s0) == 0.0 for v, s0 in zip(sim._transport_vesicles, s_fix0))
+    # Bicuculline: more spikes, and nearly everybody at the same time
+    _perfuse(sim, "Drug_B")
+    _advance(sim, 8.0)
+    fires, together = len(sim._spike_log), 0
+    for _ in range(80):
+        sim.step(0.5)
+        together = max(together, int((sim._ca_levels > 0.35).sum()))
+    assert len(sim._spike_log) - fires > 1.4 * washed
+    assert together >= 6
 
-    # 6. Temperature Q10 scaling: 37 C is strictly faster than 20 C
-    sim_cold = create_sim(n_neurons=8, world_size=512, seed=19)
-    sim_warm = create_sim(n_neurons=8, world_size=512, seed=19)
-    sim_cold.state_devices["Temperature"] = {"label": "20"}
-    sim_warm.state_devices["Temperature"] = {"label": "37"}
-    s0_c = [v["s"] for v in sim_cold._transport_vesicles]
-    s0_w = [v["s"] for v in sim_warm._transport_vesicles]
-    for _ in range(20):
-        sim_cold.step(1.0)
-        sim_warm.step(1.0)
-    dist_cold = sum(abs(v["s"] - s0) for v, s0 in zip(sim_cold._transport_vesicles, s0_c))
-    dist_warm = sum(abs(v["s"] - s0) for v, s0 in zip(sim_warm._transport_vesicles, s0_w))
-    assert dist_warm > dist_cold * 1.6, f"Expected Q10 speedup: warm={dist_warm:.1f} vs cold={dist_cold:.1f}"
+    _perfuse(sim, "Fix")
+    sim.step(0.5)
+    x, s, g = sim._x.copy(), sim._ves["s"].copy(), sim._g.copy()
+    _advance(sim, 5.0)
+    np.testing.assert_array_equal(sim._x, x)
+    np.testing.assert_array_equal(sim._ves["s"], s)
+    np.testing.assert_array_equal(sim._g, g)
+
+    dist = {}
+    for label in ("20", "37"):
+        sim = create_sim(seed=19)
+        sim.state_devices["Temperature"] = {"label": label}
+        track = np.zeros(len(sim._ves["s"]))
+        for _ in range(40):
+            before = sim._ves["s"].copy()
+            sim.step(0.25)
+            track += np.abs(sim._ves["s"] - before)
+        dist[label] = track.sum()
+    assert dist["37"] > 1.6 * dist["20"]
 
 
-def test_200_step_steady_state_stability():
-    """200 continuous steps stay completely finite, bounded, and artifact-free."""
-    sim = create_sim(n_neurons=8, world_size=512, seed=3)
+def test_vesicles_travel_both_ways_pause_and_turn():
+    sim = create_sim(seed=7)
+    p0 = sim.get_vesicle_positions()
+    assert len(p0) >= 48
+    sim.mode = 2
+    before = sim.snap_frame(exposure=50.0).astype(np.float32)
+    _advance(sim, 15.0)
+    p1 = sim.get_vesicle_positions()
+    ds = np.array([b["s"] - a["s"] for a, b in zip(p0, p1)])
+    assert (ds > 3.0).sum() >= 10 and (ds < -3.0).sum() >= 10
+    assert all(0.0 <= v["s"] <= v["track_length"] for v in p1)
+    vt = sim.get_ground_truth()["vesicle_transport"]
+    assert vt["total_pauses"] > 0 and vt["total_reversals"] > 0
+    after = sim.snap_frame(exposure=50.0).astype(np.float32)
+    assert np.abs(after - before).mean() > 0.5
+
+
+def test_long_run_and_well_revisit():
+    sim = create_sim(seed=3)
     for _ in range(200):
         sim.step(1.0)
-
-    assert np.isfinite(sim._ca_levels).all()
-    assert np.isfinite(sim._v_mem).all()
+    assert np.isfinite(sim._x).all() and np.isfinite(sim._ca_levels).all()
     assert (sim._ca_levels >= 0.0).all() and (sim._ca_levels <= 1.5).all()
-    assert (sim._v_mem >= -80.0).all() and (sim._v_mem <= -40.0).all()
-
-    for v in sim._transport_vesicles:
-        _, _, total_l, _ = sim._transport_tracks[v["track"]]
-        assert 0.0 <= v["s"] <= total_l
-
-    for mode in (0, 1, 2):
-        sim.mode = mode
-        img = sim.snap_frame(exposure=50.0, intensity=1.0)
-        assert img.shape == (512, 512)
-        assert img.dtype == np.uint8
-        assert np.isfinite(img).all()
+    v = np.array(sim.get_ground_truth()["calcium"]["v_mem"])
+    assert (v > -80.0).all() and (v < -40.0).all()
+    assert np.hypot(sim._x - sim._net.x, sim._y - sim._net.y).max() < 30.0
+    t, wall = sim._time, time.perf_counter()
+    sim.fast_forward(600.0)
+    assert time.perf_counter() - wall < 2.0
+    assert sim._time == pytest.approx(t + 600.0)
 
 
-def test_zstage_focus_response():
-    """ZStage sweep modulates 3D axial focus cleanly with peak sharpness at z=0."""
+# ── Image ────────────────────────────────────────────────────────────────────
+
+
+def test_label_image_matches_the_fluorescence():
+    """The ground truth lies on the cells at every magnification, and somata can be segmented."""
+    sim = create_sim(seed=42)
+    sim.step(1.0)
+    sim.mode = 1
+    for obj in (10, 20, 40):
+        sim.current_objectiv = obj
+        img = cv2.GaussianBlur(sim.snap_frame(exposure=50.0), (0, 0), 1.0).astype(np.float32)
+        soma, nuc, whole = (sim.get_label_image(k) for k in ("soma", "nucleus", "neuron"))
+        assert soma.shape == img.shape
+        outside = cv2.dilate((whole > 0).astype(np.uint8), np.ones((9, 9))) == 0
+        assert img[(soma > 0) & (nuc == 0)].mean() > 5.0 * img[outside].mean()
+        assert img[(whole > 0) & (soma == 0)].mean() > 2.0 * img[outside].mean()
+        assert np.all(soma[nuc > 0] > 0)
+    # A plain threshold and opening finds most cell bodies
+    sim.current_objectiv = 10
+    img = cv2.GaussianBlur(sim.snap_frame(exposure=50.0), (0, 0), 1.5)
+    soma = sim.get_label_image("soma")
+    fg = cv2.morphologyEx((img > 30).astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    found = sum(fg[soma == i].mean() > 0.5 for i in range(1, 9))
+    assert found >= 6
+
+
+def test_focus_separates_the_layers():
     core, sim = setup_neuron(n_neurons=8, world_size=512, seed=0)
     _stop_live_engine()
     core.setConfig("Channel", "phase-contrast")
     core.setProperty("Objective", "Label", "20x")
 
-    def _sharpness(img: np.ndarray) -> float:
-        lap = cv2.Laplacian(img.astype(np.float32), cv2.CV_32F)
-        return float(lap.var())
+    def sharp(z):
+        core.setPosition("ZStage", z)
+        img = core.snap().astype(np.float32)
+        return img, float(cv2.Laplacian(cv2.GaussianBlur(img, (0, 0), 1.0), cv2.CV_32F).var())
 
-    core.setPosition("ZStage", 0.0)
-    img_z0 = core.snap()
-    core.setPosition("ZStage", -2.0)
-    img_zm2 = core.snap()
-    core.setPosition("ZStage", 10.0)
-    img_z10 = core.snap()
-
-    s0 = _sharpness(img_z0)
-    s10 = _sharpness(img_z10)
-    assert s0 > s10 * 1.4, f"In-focus z=0 ({s0:.1f}) must be sharper than z=10 um ({s10:.1f})"
-    # Fine axial sectioning between astrocyte plane (-2 um) and neuronal plane (0 um)
-    diff_fine = float(np.mean(np.abs(img_z0.astype(np.float32) - img_zm2.astype(np.float32))))
-    assert diff_fine > 1.5, f"Expected fine Z-sectioning response between z=0 and z=-2 (diff={diff_fine:.2f})"
+    img0, s0 = sharp(0.0)
+    img2, _ = sharp(-2.0)
+    _, s10 = sharp(10.0)
+    assert s0 > 1.4 * s10
+    assert np.abs(img0 - img2).mean() > 1.5
 
 
-def test_modular_optics_and_laptop_latency():
-    """Verify MicroscopeRig transmitted/epi modalities and fast <=60 ms/frame laptop performance."""
+def test_optics_dirt_stays_when_the_stage_moves():
+    sim = create_sim(seed=1)
+    dust = sim._dust(512, 512).copy()
+    sim.camera_offset = np.array([40.0, -25.0])
+    np.testing.assert_array_equal(sim._dust(512, 512), dust)
+    assert dust.min() < 0.985
+
+
+def test_rig_modalities_and_speed():
     sim = create_sim(n_neurons=8, world_size=512, seed=0)
-
-    # Latency check across modes 0, 1, 2 (warm up 1 frame first)
     for mode in (0, 1, 2):
         sim.mode = mode
-        _ = sim.snap_frame(exposure=50.0, intensity=1.0)
+        sim.snap_frame(exposure=50.0, intensity=1.0)
         ts = []
         for _ in range(5):
             t0 = time.perf_counter()
             img = sim.snap_frame(exposure=50.0, intensity=1.0)
-            ts.append((time.perf_counter() - t0) * 1000.0)
+            ts.append(1e3 * (time.perf_counter() - t0))
             assert img.shape == (512, 512) and img.dtype == np.uint8
-        med_ms = float(np.median(ts))
-        assert med_ms <= 60.0, f"mode {mode} too slow: {med_ms:.1f} ms/frame"
+        assert float(np.median(ts)) <= 60.0
 
-    # MicroscopeRig full transmitted + FPbase spectral verification
     rig = MicroscopeRig.from_preset("inverted_widefield")
     try:
         rig.mount(sim, realtime=False)
-        bf = rig.snap_channel("Brightfield", exposure=50.0)
-        ph = rig.snap_channel("Phase", exposure=50.0)
-        dic = rig.snap_channel("DIC", exposure=50.0)
-        df = rig.snap_channel("Darkfield", exposure=50.0)
-        gfp = rig.snap_channel("GFP", exposure=60.0)
-        mscar = rig.snap_channel("mScarlet3", exposure=60.0)
-
-        assert float(np.mean(np.abs(bf.astype(np.float32) - ph.astype(np.float32)))) > 6.0
-        assert float(np.mean(np.abs(ph.astype(np.float32) - dic.astype(np.float32)))) > 6.0
-        assert float(np.mean(np.abs(dic.astype(np.float32) - df.astype(np.float32)))) > 20.0
-        assert float(gfp.max()) >= 80.0
-        assert float(mscar.max()) >= 80.0
+        snap = {c: rig.snap_channel(c, exposure=50.0).astype(np.float32) for c in ("Brightfield", "Phase", "DIC", "Darkfield")}
+        assert np.abs(snap["Brightfield"] - snap["Phase"]).mean() > 6.0
+        assert np.abs(snap["Phase"] - snap["DIC"]).mean() > 6.0
+        assert np.abs(snap["DIC"] - snap["Darkfield"]).mean() > 20.0
+        assert rig.snap_channel("GFP", exposure=60.0).max() >= 80
+        assert rig.snap_channel("mScarlet3", exposure=60.0).max() >= 80
         rig.unmount()
     finally:
         rig.close()
-
-    # Check BACKEND_INFO metadata completeness
-    assert "SLM" in BACKEND_INFO["extra_devices"]
-    assert "Perfusion" in BACKEND_INFO["extra_devices"]
-    assert "SLM" in BACKEND_INFO["device_effects"]
-    assert "Perfusion" in BACKEND_INFO["device_effects"]
+    for key in ("SLM", "Perfusion"):
+        assert key in BACKEND_INFO["extra_devices"] and key in BACKEND_INFO["device_effects"]

@@ -42,13 +42,11 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB panels of the neuron backend.
 
     1. Phase-contrast living DIV 14 hippocampal culture over an astrocyte feeder carpet
-       (plump pyramidal/multipolar somata, pearlescent halos, translucent oval nuclei,
-       dark 3D nucleoli, tapering spiny dendrites, and crisscrossing axonal fascicles).
+       (phase-bright somata with nucleoli, dendrites, axon bundles, glia, debris, microglia).
     2. MAP2-GFP / GCaMP6f (green) + Synaptophysin (magenta) 2-channel fluorescence merge
-       with crisp dendritic spines, dark ovoid nuclear exclusion, and pinpoint boutons.
+       with dark nuclei, faint spines and boutons strung along axons and dendrites.
     3. SLM ChR2 optogenetic stimulation & propagating synaptic cascade (cyan optical
-       target ring over stimulated pyramidal neuron + propagating dendritic bAP Ca2+
-       wave + downstream postsynaptic neurons firing).
+       target ring over the stimulated neuron, its postsynaptic partners light up as well).
     4. High-mag 20x Bicuculline (GABA_A block) synchronized burst + live bidirectional
        axonal synaptophysin vesicular transport trails along crossing axons.
     """
@@ -69,8 +67,9 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # ── 3. SLM ChR2 Optogenetic Stimulation & Synaptic Cascade ──
     sim_slm = create_sim(n_neurons=8, world_size=512, seed=seed, internal_scale=4)
-    # Dim resting baseline slightly so the ChR2-evoked synaptic cascade pops dramatically
-    sim_slm._ca_base_dim = 0.56
+    # No spontaneous activity in this panel: everything that lights up was set off by the light
+    sim_slm.enable_calcium_activity(frequency=0.0)
+    sim_slm.step(2.0)
     adj = sim_slm.get_connectivity_ground_truth().get("adjacency", {})
     # Choose a well-connected excitatory neuron near the center
     candidates = [
@@ -91,9 +90,9 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     slm_mask = np.zeros((512, 512), dtype=np.uint8)
     cv2.circle(slm_mask, (tx, ty), spot_r, 255, -1)
     sim_slm.apply_slm_mask(slm_mask)
-    sim_slm.step(1.0)
+    sim_slm.step(0.5)
     sim_slm.apply_slm_mask(np.zeros((512, 512), dtype=np.uint8))
-    sim_slm.step(0.65)
+    sim_slm.step(0.1)
 
     map2_fire = snap_channel(sim_slm, mode=1, exposure=55.0)
     syn_fire = snap_channel(sim_slm, mode=2, exposure=46.0)
@@ -122,8 +121,12 @@ def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
 
     # Apply Bicuculline (GABA_A block) via Perfusion pharmacology to drive synchronized burst
     sim_tr.state_devices["Perfusion"] = {"state": 5, "label": "Drug_B"}
-    for _ in range(5):
-        sim_tr.step(0.8)
+    sim_tr.step(3.0)
+    # Wait for the next network burst, and take the picture at its height
+    for _ in range(200):
+        sim_tr.step(0.1)
+        if np.median(sim_tr._ca_levels) > 0.45:
+            break
 
     # Capture 6 short time-lapse frames of synaptophysin to reveal crisp bidirectional vesicle tracks!
     syn_frames = []
