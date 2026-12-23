@@ -358,7 +358,7 @@ def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, zf, spread, sig, tile, top, 
         i, L, A = idx[int(g[22])], int(g[23]), amp[int(g[22])]
         ix0, iy0, ix1, iy1 = _box(g, x0, y0, s, W, H)
         zc, d = g[12] - zf, S.dying[i]
-        base = 105.0 * A * S.wall[i, L] / (sub * sub)      # young walls (buds) hold little chitin
+        base = 125.0 * A * S.wall[i, L] / (sub * sub)      # young walls (buds) hold little chitin
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
                 for k in range(sub * sub):

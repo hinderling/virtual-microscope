@@ -194,4 +194,4 @@ def test_vacuoles_only_remove_light_that_is_there(monkeypatch):
     sim._stamp += 1
     _clean(sim, 2)
     assert len(lowest) == 1
-    assert lowest[0] > -0.1
+    assert lowest[0] > -1e-3

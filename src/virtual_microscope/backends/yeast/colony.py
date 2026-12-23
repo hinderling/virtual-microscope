@@ -269,7 +269,7 @@ def _start_bud(S, i, n, T, rng):
     S.rend[i] = S.r[i, 0] * (0.76 + 0.10 * _u(rng))
     S.q[i, 1] = 1.10 + 0.16 * _u(rng)
     S.r[i, 1] = 0.02
-    S.wall[i, 1] = 0.45
+    S.wall[i, 1] = 0.66
     S.th[i, 1] = S.th[i, 0] + S.bang[i]
     S.pos[i, 1, 0], S.pos[i, 1, 1], S.pos[i, 1, 2], _, _ = _bud_target(S, i, T)
     _random_shape(S, i, 1, rng)
