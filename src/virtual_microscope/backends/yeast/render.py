@@ -14,12 +14,12 @@ import numpy as np
 from virtual_microscope.pipeline.image_utils import fast_blur
 
 from . import raster
-from .optics import SPRITE_Z, PhaseContrast, add_ghost, ghost_stack
+from .optics import SPRITE_PX, SPRITE_Z, PhaseContrast, add_ghost, ghost_stack
 
 FOCUS = 2.4          # height above the glass that is sharp when the Z stage reads 0 (um)
 PAD = 32             # extra border so halos and blur are right at the edge of the field
 Z_GLASS = 0.3
-Z_LAYERS = (1.4, 2.1, 2.8, 3.5, 4.4, 5.6, 7.2)
+Z_LAYERS = (1.4, 2.1, 2.9, 3.9, 5.2, 7.2)
 SUB = {10: 3, 20: 2}                                   # samples per pixel at low magnification
 NA = {10: 0.30, 20: 0.50, 40: 0.75, 100: 1.30}
 # fluorescence: blur radii (um) of the layers light is sorted into by its distance from focus
@@ -147,7 +147,7 @@ class YeastRenderer:
             b = self._buf[(H, W)] = dict(
                 q1=np.zeros((H, W), np.float32), q2=np.zeros((H, W), np.float32),
                 id1=np.full((H, W), -1, np.int32), id2=np.full((H, W), -1, np.int32),
-                tmp=np.zeros((H, W), np.float32))
+                tmp=np.zeros((H, W), np.float32), share=np.zeros((H, W), np.float32))
         else:
             b["q1"][:] = b["q2"][:] = 0.0
             b["id1"][:] = b["id2"][:] = -1
@@ -223,7 +223,7 @@ class YeastRenderer:
         b = v["buf"]
         raster.phase_map(S, v["idx"], v["m"], v["geo"], v["sharp"], v["bx"], v["by"], v["s"], v["sub"],
                          sim.colony.T, self._texture(sim), b["q1"], b["q2"], b["id1"], b["id2"],
-                         b["tmp"], np.asarray(lev), field, opd)
+                         b["tmp"], b["share"], np.asarray(lev), field, opd)
         return field, opd, lev
 
     def render_phase_contrast(self, sim, x0, y0, fov, h, w, zf: float = FOCUS) -> np.ndarray:
@@ -254,18 +254,24 @@ class YeastRenderer:
             self._ghosts[mag] = ghost_stack(mag)
         st, s = self._ghosts[mag], v["s"]
         ox, oy = v["bx"] + PAD / s, v["by"] + PAD / s
+        # they are blurred anyway: draw them on a coarser grid and enlarge
+        h, w = img.shape
+        f = max(1, int(s / SPRITE_PX))
+        s /= f
+        veil = np.ones((h // f, w // f), np.float32)
         for k in on:
             i = v["idx"][k]
             for L in range(2):
                 r = S.r[i, L]
                 if r > 0.3:
                     x, y, z = S.pos[i, L]
-                    add_ghost(img, st, SPRITE_Z, (x - ox) * s, (y - oy) * s, s * r / 2.5,
+                    add_ghost(veil, st, SPRITE_Z, (x - ox) * s, (y - oy) * s, s * r / 2.5,
                               abs(z - zf) * (2.5 / max(r, 1.2)), float(v["ghost"][k]) * min(1.0, r / 2.0))
         for x, y, z, a in specks:                     # fine particles carried by the medium
-            if -30 < (x - ox) * s < img.shape[1] + 30 and -30 < (y - oy) * s < img.shape[0] + 30:
-                add_ghost(img, st, SPRITE_Z, (x - ox) * s, (y - oy) * s, 0.34 * s,
+            if -30 < (x - ox) * s < veil.shape[1] + 30 and -30 < (y - oy) * s < veil.shape[0] + 30:
+                add_ghost(veil, st, SPRITE_Z, (x - ox) * s, (y - oy) * s, 0.34 * s,
                           3.0 + abs(z - zf) * 2.0, a)
+        img *= veil if f == 1 else cv2.resize(veil, (w, h), interpolation=cv2.INTER_CUBIC)
 
     def optical_fields(self, sim, x0, y0, fov, h, w):
         """(phase in rad, absorbance, scatter) for the rig's shared transmitted-light optics."""

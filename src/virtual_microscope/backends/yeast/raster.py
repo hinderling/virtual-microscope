@@ -36,7 +36,7 @@ _SIN = np.sin(_PH).astype(np.float32)
 # ── geometry ─────────────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def geometry(S, idx, m, T, geo):
     """Cache what every pixel of a cell needs: transforms, outline irregularity, neck."""
     for n in range(m):
@@ -69,7 +69,7 @@ def geometry(S, idx, m, T, geo):
             g[32], g[33] = max(g[32], g[14] + rb), max(g[33], g[15] + rb)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _lobe_q(g, o, x, y, shmoo):
     if g[o + 4] <= 0.0:
         return -1e3
@@ -88,7 +88,7 @@ def _lobe_q(g, o, x, y, shmoo):
     return g[o + 6] * (1.0 - r2)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _cell_q(g, x, y):
     """(Q of the whole cell, share of the bud lobe 0..1)."""
     q0 = _lobe_q(g, 0, x, y, g[28])
@@ -103,7 +103,7 @@ def _cell_q(g, x, y):
     return q, (0.0 if w < 0.0 else (1.0 if w > 1.0 else w))
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _box(g, x0, y0, s, W, H, grow):
     ix0 = max(0, int((g[30] - grow - x0) * s))
     iy0 = max(0, int((g[31] - grow - y0) * s))
@@ -112,9 +112,9 @@ def _box(g, x0, y0, s, W, H, grow):
     return ix0, iy0, ix1, iy1
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def owners(geo, m, x0, y0, s, q1, q2, id1, id2):
-    """The two thickest cells at every pixel (buffers must be reset by the caller)."""
+    """The two thickest cells at every pixel (buffers must be cleared by the caller)."""
     H, W = q1.shape
     for n in range(m):
         g = geo[n]
@@ -130,27 +130,13 @@ def owners(geo, m, x0, y0, s, q1, q2, id1, id2):
                     q2[iy, ix], id2[iy, ix] = q, n
 
 
-@njit(cache=True, nogil=True)
-def reset(geo, m, x0, y0, s, q1, q2, id1, id2):
-    """Clear the owner buffers under the cells of the last frame."""
-    H, W = q1.shape
-    for n in range(m):
-        ix0, iy0, ix1, iy1 = _box(geo[n], x0, y0, s, W, H, 0.0)
-        for iy in range(iy0, iy1):
-            for ix in range(ix0, ix1):
-                q1[iy, ix] = 0.0
-                q2[iy, ix] = 0.0
-                id1[iy, ix] = -1
-                id2[iy, ix] = -1
-
-
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix):
     """(fraction of this cell's column that is its own, strength of a contact face here).
 
     Two columns that share a height range belong to cells pressed together: that range is
-    counted once, mostly for the thicker one. Cells at different heights keep their full columns and overlap in
-    projection, as they do under the microscope.
+    counted once, mostly for the thicker one. Cells at different heights keep their full
+    columns and overlap in projection, as they do under the microscope.
     """
     o, qo = id1[iy, ix], q1[iy, ix]
     if o == n:
@@ -176,7 +162,7 @@ def _shared(geo, n, q, w, q1, q2, id1, id2, iy, ix):
 # ── interior of a cell ───────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _organelle_table(S, i, T, tab):
     """World positions of vacuole lobes (rows 0..2*NV) and nuclei (2 rows) of a cell."""
     for L in range(2):
@@ -199,7 +185,7 @@ def _organelle_table(S, i, T, tab):
     return 0.75 * min(a[3], b[3]) * (1.0 - _ss(0.10, 0.80, ana)) if b[3] > 0.0 else 0.0
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _vac_q(tab, L, x, y):
     best = -1.0
     o = L * (NV + 1)
@@ -216,7 +202,7 @@ def _vac_q(tab, L, x, y):
     return best
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _nuc_q(tab, bridge, x, y):
     a, b = tab[NV], tab[2 * NV + 1]
     dx, dy = x - a[0], y - a[1]
@@ -233,7 +219,7 @@ def _nuc_q(tab, bridge, x, y):
     return q
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _tile(tile, u, v):
     n = tile.shape[0]
     fu, fv = math.floor(u), math.floor(v)
@@ -247,8 +233,8 @@ def _tile(tile, u, v):
 # ── transmitted light ────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
-def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, buf, zlev, field, opd):
+@njit(cache=True, nogil=True, error_model="numpy")
+def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, buf, share, zlev, field, opd):
     """Accumulate each cell's scattered wave exp(i phi) - 1 into the z-level it sits in.
 
     ``field`` is complex64 (levels, H, W); ``opd`` collects the plain phase (radians) for
@@ -273,7 +259,7 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
         # 1. phase of the cell body
         for iy in range(iy0, iy1):
             for ix in range(ix0, ix1):
-                acc = 0.0
+                acc = w = 0.0
                 for k in range(sub * sub):
                     x = x0 + (ix + ((k % sub) + 0.5) / sub) / s
                     y = y0 + (iy + ((k // sub) + 0.5) / sub) / s
@@ -301,6 +287,7 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
                     p += (hi - hv - hn) * c + hv * DN_VAC + hn * DN_NUC * S.dens[i]
                     acc += 2.0 * K0 * p * vis
                 buf[iy - iy0, ix - ix0] = acc / (sub * sub)
+                share[iy - iy0, ix - ix0] = w
         # 2. granules: small dense spheres, blurrier the further they are from mid-plane
         if s > 1.5:
             for L in range(2):
@@ -339,7 +326,7 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
                 re, im = amp[n] * (_COS[k] - 1.0), amp[n] * _SIN[k]
                 zz = z
                 if g[18] > 0.0:
-                    _, w = _cell_q(g, x0 + (ix + 0.5) / s, y0 + (iy + 0.5) / s)
+                    w = share[iy - iy0, ix - ix0]
                     zz = z * (1.0 - w) + g[26] * w
                 if J == 1 or zz <= zlev[0]:
                     field[0, iy, ix] += np.complex64(complex(re, im))
@@ -357,7 +344,7 @@ def phase_map(S, idx, m, geo, amp, x0, y0, s, sub, T, tile, q1, q2, id1, id2, bu
 # ── fluorescence ─────────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _put(layers, iy, ix, v, d, inv_s, sig):
     """Deposit light ``v`` emitted ``d`` um from focus into the two nearest blur layers."""
     b = d * inv_s                      # blur radius in um
@@ -373,7 +360,7 @@ def _put(layers, iy, ix, v, d, inv_s, sig):
     layers[j + 1, iy, ix] += v * f
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1, q2, id1, id2, layers):
     """Calcofluor-White: chitin shell, bud scars, birth scar and septum of every cell."""
     _, H, W = layers.shape
@@ -415,7 +402,7 @@ def wall_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1
         _scars(S, i, g, amp[n], x0, y0, s, T, zc0, spread, sig, layers)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _scars(S, i, g, amp, x0, y0, s, T, zc, spread, sig, layers):
     """Chitin rings on the mother surface; also the ring in the open neck and the septum."""
     _, H, W = layers.shape
@@ -473,7 +460,7 @@ def _scars(S, i, g, amp, x0, y0, s, T, zc, spread, sig, layers):
             _put(layers, iy + 1, ix + 1, v * fx * fy, dz, spread, sig)
 
 
-@njit(cache=True, nogil=True, inline="always")
+@njit(cache=True, nogil=True, error_model="numpy", inline="always")
 def _slab(layers, iy, ix, e, zc, h, spread, sig):
     """Spread a light-emitting column of half height h, centred at zc, over the blur layers."""
     if h <= 0.0:
@@ -483,7 +470,7 @@ def _slab(layers, iy, ix, e, zc, h, spread, sig):
         _put(layers, iy, ix, 0.4 * e * h, abs(z), spread, sig)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def cytosol_light(S, idx, m, geo, amp, x0, y0, s, sub, T, zf, spread, sig, tile, q1, q2, id1, id2, layers):
     """GFP reporter: fills the cytosol, enriched in the nucleus, kept out of the vacuole."""
     _, H, W = layers.shape

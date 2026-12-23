@@ -108,7 +108,7 @@ def grow_state(S: State, cap: int) -> State:
 # ── small helpers ────────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _u(rng):
     """Uniform random number in [0, 1) (xorshift64*, state owned by the simulation)."""
     x = rng[0]
@@ -119,25 +119,25 @@ def _u(rng):
     return float((x * np.uint64(2685821657736338717)) >> np.uint64(11)) * (1.0 / 9007199254740992.0)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _n(rng):
     """Cheap zero-mean unit-variance variate; only ever used to drive smooth processes."""
     return (_u(rng) + _u(rng) - 1.0) * 2.449489742783178
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _ss(a, b, x):
     t = (x - a) / (b - a)
     t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
     return t * t * (3.0 - 2.0 * t)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _wrap(a):
     return a - 2.0 * math.pi * math.floor((a + math.pi) / (2.0 * math.pi))
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def bud_growth(p):
     """Bud radius relative to its final radius: a pimple that swells fast, then slows."""
     p = 0.0 if p < 0.0 else p
@@ -145,7 +145,7 @@ def bud_growth(p):
     return 1.35 * c / (c + 0.35) + 0.10 * (1.0 - math.exp(-3.0 * (p - c)))
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _axes(S, i, L):
     r = S.r[i, L]
     s = math.sqrt(S.q[i, L])
@@ -154,12 +154,12 @@ def _axes(S, i, L):
     return a, b, 0.96 * b
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _polar(a, b, c, u, v, w):
     return 1.0 / math.sqrt((u / a) ** 2 + (v / b) ** 2 + (w / c) ** 2)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def septum(S, i, T):
     """0 = open neck, 1 = closed septum just before the cells separate."""
     if S.phase[i] != M_BUD:
@@ -167,13 +167,13 @@ def septum(S, i, T):
     return _ss(0.60, 1.0, 1.0 - S.timer[i] / (0.15 * T))
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def neck_width(S, i, T):
     a1 = S.r[i, 1] * math.sqrt(S.q[i, 1])
     return min(NECK * (1.0 - 0.70 * septum(S, i, T)), 0.97 * a1)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _bud_target(S, i, T):
     """Where the hinge wants the bud: (x, y, z, outward world angle, arm length)."""
     a, b, c = _axes(S, i, 0)
@@ -192,7 +192,7 @@ def _bud_target(S, i, T):
 # ── cell cycle ───────────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _init_organelles(S, i, L, rng, at_neck):
     """Fresh organelles for lobe L; a new bud gets them at its neck, with zero size."""
     a, b, c = _axes(S, i, L)
@@ -217,7 +217,7 @@ def _init_organelles(S, i, L, rng, at_neck):
     S.tex[i, L, 1] = _u(rng) * 64.0
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _random_shape(S, i, L, rng):
     S.shape[i, L, 0] = 0.09 * _n(rng)
     S.shape[i, L, 1] = 0.022 * _u(rng)
@@ -226,7 +226,7 @@ def _random_shape(S, i, L, rng):
     S.shape[i, L, 4] = 6.283 * _u(rng)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _start_bud(S, i, n, rng):
     """Pick a bud site: near a pole, beside (never on) an old scar, preferably into free space."""
     a, b, c = _axes(S, i, 0)
@@ -286,7 +286,7 @@ def _start_bud(S, i, n, rng):
     S.nscar[i] = k + 1
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _divide(S, i, n, T, rng):
     """Hand lobe 1 of cell i to the new cell n, exactly where and how it is."""
     j = n
@@ -327,7 +327,7 @@ def _divide(S, i, n, T, rng):
     S.vft[i, 0] = min(0.66, S.vft[i, 0] + 0.04)      # a little with every birth
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _cycle(S, i, n, h, gf, hot, drug, thr, T, maxn, food, rng):
     """Advance one cell through growth, budding, division or death. Returns the new n."""
     if S.dead[i]:
@@ -394,7 +394,7 @@ def _cycle(S, i, n, h, gf, hot, drug, thr, T, maxn, food, rng):
 # ── organelles ───────────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _nucleus_to_bud_frame(S, i):
     t0, t1 = S.th[i, 0], S.th[i, 1]
     c0, s0, c1, s1 = math.cos(t0), math.sin(t0), math.cos(t1), math.sin(t1)
@@ -406,7 +406,7 @@ def _nucleus_to_bud_frame(S, i):
     S.nuc[i, 1, 3] = S.nuc[i, 0, 3]
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _confine(p, rad, a, b, c, k):
     """Push a sphere (x, y, z in p, radius rad) back inside an ellipsoid by fraction k."""
     aa, bb, cc = max(a - rad, 0.05), max(b - rad, 0.05), max(c - rad, 0.05)
@@ -418,7 +418,7 @@ def _confine(p, rad, a, b, c, k):
         p[2] *= f
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _organelles(S, i, h, act, T, rng):
     ev, eg, ep = math.exp(-h / 0.9), math.exp(-h / 0.45), math.exp(-h / 0.30)
     kv, kg = math.sqrt(1.0 - ev * ev), math.sqrt(1.0 - eg * eg)
@@ -571,7 +571,7 @@ def _organelles(S, i, h, act, T, rng):
 # ── mechanics ────────────────────────────────────────────────────────────────
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _grid(S, n, W, H, head, nxt, gx, gy):
     head[:] = -1
     for i in range(n):
@@ -586,7 +586,7 @@ def _grid(S, n, W, H, head, nxt, gx, gy):
             head[cy * gx + cx] = k
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _contact(S, i, L, j, M, kap):
     """Resolve one touching pair of ellipsoids: shift, turn, and report the squeeze."""
     dx = S.pos[j, M, 0] - S.pos[i, L, 0]
@@ -635,7 +635,7 @@ def _contact(S, i, L, j, M, kap):
     return max(ov, 0.0) if ov > 0.0 else 1e-9
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _near_pairs(S, n, head, nxt, gx, gy, pairs):
     """List all lobe pairs of different cells that could touch during this substep."""
     cnt, cap = 0, len(pairs)
@@ -664,7 +664,7 @@ def _near_pairs(S, n, head, nxt, gx, gy, pairs):
     return cnt
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _mechanics(S, n, h, T, W, H, head, nxt, gx, gy, pairs, sq, tc):
     kap = 1.0 - math.exp(-h / 0.10)
     kj = 1.0 - math.exp(-h / 0.04)
@@ -728,7 +728,7 @@ def _mechanics(S, n, h, T, W, H, head, nxt, gx, gy, pairs, sq, tc):
                 S.pos[j, 0, 2] += dz * s
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _settle_and_flow(S, i, h, flow, act, rng):
     """Height above the glass, slow rocking, and the ride with the medium once detached."""
     a, b, c = _axes(S, i, 0)
@@ -780,7 +780,7 @@ def _settle_and_flow(S, i, h, flow, act, rng):
     S.th[i, 0] += S.wob[i, 2] * free * h
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def crowding(S, n, head, nxt, gx, gy):
     """Number of attached neighbours within ~12 um of every cell."""
     for i in range(n):
@@ -800,7 +800,7 @@ def crowding(S, n, head, nxt, gx, gy):
         S.crowd[i] = cnt - 1.0
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def advance(S, n, h, nsub, gf, hot, drug, thr, T, maxn, target, flow, food, W, H,
             head, nxt, gx, gy, pairs, sq, tc, rng, stats):
     """Run ``nsub`` substeps of length ``h``. Returns the new number of rows.
