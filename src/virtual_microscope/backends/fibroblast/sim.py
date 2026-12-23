@@ -10,7 +10,8 @@ are drawn by :mod:`.render`.  This module connects them to the microscope:
 Drugs, temperature and cyclic stretch act only by changing rates in the mechanical model
 (:data:`.culture.ENV_REST`), so every response unfolds gradually and is reversible.
 
-World scale: 1 world pixel = 1 um; one step corresponds to about one minute.
+World scale: 1 world pixel = 1 um.  Time is compressed: one step (one second at the default speed)
+is :data:`PACE` minutes in the life of a cell, and mitosis is far more frequent than in reality.
 """
 
 from __future__ import annotations
@@ -27,8 +28,10 @@ from virtual_microscope.pipeline.transmitted_optics import OpticalPathField
 
 from . import culture as K
 from . import render
+from .surroundings import ACTIN, DAPI, DIC, Surroundings
 
 FIBRE_TYPES = {K.VENTRAL: "ventral", K.DORSAL: "dorsal", K.CAP: "perinuclear_cap", K.ARC: "transverse_arc"}
+PACE = 2.2                # minutes of cell life per step
 VISIBLE = 0.05            # fibres and adhesions below this level are not counted
 CATCHUP_STEPS = 90        # most steps simulated when a well is revisited ...
 CATCHUP_SUBSTEP = 1.0     # ... at this internal resolution, since nobody watches
@@ -188,7 +191,8 @@ class FibroblastSim(SimBase):
         }
 
         # Drugs.  "dimming" values are the loss of F-actin (negative: gain) at full effect;
-        # the remaining entries describe how the mechanics of the cell changes.
+        # the remaining entries describe how the mechanics of the cell changes; "ring" and
+        # "spindle" are the loss of the contractile ring and of the mitotic spindle.
         self._drug_active = False
         self._drug_name = None
         self._drug_effect = 0.0
@@ -200,13 +204,13 @@ class FibroblastSim(SimBase):
             "cytochalasin_d": {
                 "target_effect": 1.0, "onset_rate": 0.08, "washout_rate": 0.04,
                 "fiber_dimming": 0.9, "fa_dimming": 0.85, "lamellipodium_loss": True,
-                "contract": 0.9, "shrink": 0.50, "branch": 0.0, "cling": 1.0, "foci": 1.0,
+                "contract": 0.9, "shrink": 0.50, "branch": 0.0, "cling": 1.0, "foci": 1.0, "ring": 1.0,
             },
             # Monomer sequestration
             "latrunculin_a": {
                 "target_effect": 1.0, "onset_rate": 0.10, "washout_rate": 0.03,
                 "fiber_dimming": 0.95, "fa_dimming": 0.9, "lamellipodium_loss": True,
-                "contract": 0.8, "shrink": 0.55, "branch": 0.0, "cling": 0.8, "foci": 0.7,
+                "contract": 0.8, "shrink": 0.55, "branch": 0.0, "cling": 0.8, "foci": 0.7, "ring": 1.0,
             },
             # ROCK and myosin-II inhibitors: no tension, hence no fibres; branches keep growing
             "y27632": {
@@ -217,13 +221,14 @@ class FibroblastSim(SimBase):
             "blebbistatin": {
                 "target_effect": 1.0, "onset_rate": 0.08, "washout_rate": 0.05,
                 "fiber_dimming": 0.92, "fa_dimming": 0.8, "lamellipodium_loss": False,
-                "contract": 0.15, "shrink": 0.35, "branch": 1.0, "cling": 1.0, "foci": 0.0,
+                "contract": 0.15, "shrink": 0.35, "branch": 1.0, "cling": 1.0, "foci": 0.0, "ring": 1.0,
             },
-            # Microtubule loss frees GEF-H1: RhoA up, contraction and thicker fibres
+            # Microtubule loss frees GEF-H1: RhoA up, contraction and thicker fibres.
+            # Without a spindle dividing cells stay round
             "nocodazole": {
                 "target_effect": 1.0, "onset_rate": 0.07, "washout_rate": 0.04,
                 "fiber_dimming": -0.4, "fa_dimming": -0.3, "lamellipodium_loss": True,
-                "contract": 1.7, "shrink": 0.15, "branch": 0.0, "cling": 0.0, "foci": 0.0,
+                "contract": 1.7, "shrink": 0.15, "branch": 0.0, "cling": 0.0, "foci": 0.0, "spindle": 1.0,
             },
         }
         self._step_count = 0
@@ -249,20 +254,12 @@ class FibroblastSim(SimBase):
         ]
 
         self.culture = K.Culture(n_cells, self.width, self.height, seed)
-        self._cell_dicts: list[dict] = [{"id": i, "fibers": [], "arcs": [], "focal_adhesions": []} for i in range(n_cells)]
+        self._cell_dicts: list[dict] = []
+        self._people: dict[int, dict] = {}        # cell id -> persistent description
         self._records: dict[int, dict] = {}       # fibre / adhesion uid -> persistent description
         self._dicts_version = -1
 
-        # Dust on the coverslip (x, y, radius, optical path) and a few floating beads
-        n_dust = max(12, int(self.width * self.height / 18000))
-        n_bead = max(1, int(self.rng.poisson(max(1, n_cells // 10))))
-        size = np.array([self.width, self.height])
-        self._dust = np.column_stack([
-            self.rng.uniform(8, size - 8, (n_dust, 2)), self.rng.uniform(0.45, 1.15, n_dust),
-            self.rng.uniform(0.18, 0.50, n_dust)])
-        self._beads = np.column_stack([
-            self.rng.uniform(22, size - 22, (n_bead, 2)), self.rng.uniform(1.4, 2.5, n_bead)])
-        self._bg_grad = self.rng.uniform(-1.8, 1.8, 2)     # slightly uneven illumination
+        self.surroundings = Surroundings(self.width, self.height, seed)
 
     # ------------------------------------------------------------------
     # Rendering
@@ -286,7 +283,7 @@ class FibroblastSim(SimBase):
         key = self._view_key()
         if self._view_cache is None or self._view_cache[0] != key:
             x0, y0, scale, h, w = self._viewport_params()
-            self._view_cache = key, render.views(self.culture, x0, y0, scale, (h, w))
+            self._view_cache = key, render.views(self.culture, x0, y0, scale, (h, w), self._focus())
         return self._view_cache[1]
 
     def _render_transmitted_fields(self) -> OpticalPathField:
@@ -296,17 +293,11 @@ class FibroblastSim(SimBase):
         if cached is not None:
             return cached
         x0, y0, scale, h, w = self._viewport_params()
-        opd, absorb, scatter = render.optical_path(self.culture, self._cell_views(), (h, w), self._focus())
-        one = np.ones(1)
-        for spots in (self._dust, self._beads):
-            for q in spots:
-                x, y = (q[0] - x0) * scale, (q[1] - y0) * scale
-                r = math.sqrt((q[2] * scale) ** 2 + 0.5)
-                if not (-r < x < w + r and -r < y < h + r):
-                    continue
-                amp = (q[3] if len(q) > 3 else 0.85) * min(1.0, (q[2] * scale / r) ** 2)
-                for field, gain in ((opd, 1.0), (absorb, 0.2), (scatter, 0.8)):
-                    render.bumps(field, one * x, one * y, one * r, one * r, one, 0 * one, one * amp * gain, 0.6 * one)
+        opd, absorb, scatter = render.optical_path(self.culture, self._cell_views(), (h, w), self._focus(), _blur)
+        loose = np.zeros((h, w), np.float32)
+        self.surroundings.draw(loose, DIC, x0, y0, scale, self._focus())
+        for field, gain in ((opd, 1.0), (absorb, 0.2), (scatter, 0.8)):
+            field += np.float32(gain) * loose
         for field in (opd, absorb, scatter):
             np.maximum(field, 0.0, out=field)
         if len(self._tx_field_cache) >= 8:
@@ -326,19 +317,20 @@ class FibroblastSim(SimBase):
         k = np.float32(0.125 * root * 0.70710678)
         shear = (cv2.Sobel(mix, cv2.CV_32F, 1, 0, ksize=3) + cv2.Sobel(mix, cv2.CV_32F, 0, 1, ksize=3)) * k
         img = np.tanh(shear) * np.float32(98.0) - cv2.GaussianBlur(field.absorb, (0, 0), max(0.45, 0.42 * root)) * np.float32(22.0)
-        img += np.float32(143.0) + np.float32(self._bg_grad[0]) * np.linspace(-1, 1, w, dtype=np.float32)[None, :]
-        img += np.float32(self._bg_grad[1]) * np.linspace(-1, 1, h, dtype=np.float32)[:, None]
+        img += np.float32(143.0) + self.surroundings.on_camera((h, w))
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
     def _render_fluorescence(self, mode: int) -> np.ndarray:
         """Clean photon field of DAPI (1) or phalloidin (2) on a dark pedestal of 4."""
-        _, _, _, h, w = self._viewport_params()
+        x0, y0, scale, h, w = self._viewport_params()
         views = self._cell_views()
         if mode == 1:
             sig = render.dapi(self.culture, views, (h, w), self._focus(), _blur)
+            self.surroundings.draw(sig, DAPI, x0, y0, scale, self._focus())
         else:
             foci = self._profile().get("foci", 0.0) * self._drug_effect
             sig = render.phalloidin(self.culture, views, (h, w), _blur, foci)
+            self.surroundings.draw(sig, ACTIN, x0, y0, scale, self._focus())
             # Soft shoulder of the camera curve: heavy cables do not burn out
             sig = np.float32(330.0) * sig / (sig + np.float32(230.0))
         return np.clip(np.float32(4.0) + sig, 0.0, 255.0).astype(np.uint8)
@@ -472,6 +464,8 @@ class FibroblastSim(SimBase):
         env[K.E_POLAR] = 1.0 - 0.40 * env[K.E_BRANCH]
         env[K.E_COLD] = cold
         env[K.E_CLOCK] = 1.0 - (1.0 - min(self._temperature_factor(), 1.0)) * min(5.0 * cold, 1.0)
+        env[K.E_RING] = 1.0 - q.get("ring", 0.0) * e
+        env[K.E_SPINDLE] = 1.0 - q.get("spindle", 0.0) * e
         env[K.E_STRAIN] = self._strain_felt
         env[K.E_SDIR] = self._stretch_direction
         # Under strain cells spread both ways along the quiet direction and crawl less
@@ -496,7 +490,8 @@ class FibroblastSim(SimBase):
         self._update_drug_effect(effective)
         self._strain_felt += (self._stretch_strain - self._strain_felt) * (1.0 - math.exp(-dt / STRAIN_ONSET))
         self._update_environment()
-        self.culture.run(effective, self._substep)
+        self.culture.run(effective * PACE, self._substep)
+        self.surroundings.step(dt)
         self._state_version += 1
 
     def step_autonomous(self, dt: float = 1.0):
@@ -523,17 +518,22 @@ class FibroblastSim(SimBase):
 
     @property
     def _cells(self) -> list[dict]:
-        """Description of every cell, its fibres and adhesions at the present time.
+        """Description of every cell in the field, its fibres and adhesions at the present time.
+
+        Cells divide, die, leave and arrive: identify them by ``id``, not by their place in the list.
 
         Fibre and adhesion records persist for as long as the object exists.  ``p0_world``
         and ``p1_world`` are the anchoring points on the glass and never change.
         """
         if self._dicts_version == self._state_version:
             return self._cell_dicts
-        s, alive = self.culture.s, {}
-        for m, d in enumerate(self._cell_dicts):
+        s, alive, people = self.culture.s, {}, {}
+        for m in self.culture.rows():
             c = s.c[m]
-            K._measure(c, s.p[m], s.n[m])
+            if not (0.0 <= c[K.NX] <= self.width and 0.0 <= c[K.NY] <= self.height) or c[K.LIFT] > 0.6 * K.GONE:
+                continue
+            cid = int(c[K.CID])
+            d = people[cid] = self._people.get(cid) or {"id": cid, "mother": int(c[K.MOTHER])}
             # Ellipse of equal second moments
             side = math.sqrt(c[K.AREA] / math.pi * math.sqrt((1.0 + c[K.ELONG]) / max(1.0 - c[K.ELONG], 1e-3)))
             q0, q1 = 0.0, 0.0
@@ -570,10 +570,20 @@ class FibroblastSim(SimBase):
             d.update(cx=float(c[K.CX]), cy=float(c[K.CY]), nx=float(c[K.NX]), ny=float(c[K.NY]),
                      angle=(0.5 * math.atan2(q1, q0)) % math.pi, polarity=float(c[K.POL]) % (2.0 * math.pi),
                      area=float(c[K.AREA]), length=2.0 * side, width=2.0 * float(c[K.AREA]) / math.pi / side,
-                     has_lamellipodium=bool(c[K.LEAD] > 8.0))
-        self._records = alive
+                     has_lamellipodium=bool(c[K.LEAD] > 8.0), phase=K.PHASES[int(c[K.PHASE])], nuclei=self._nuclei(c))
+        self._records, self._people = alive, people
+        self._cell_dicts = list(people.values())
         self._dicts_version = self._state_version
         return self._cell_dicts
+
+    @staticmethod
+    def _nuclei(c: np.ndarray) -> list[tuple[float, float]]:
+        """Centres of the DNA masses: one, or two in anaphase and in binucleate cells."""
+        x, y = float(c[K.NX]), float(c[K.NY])
+        if c[K.TWIN] == 0.0:
+            return [(x, y)]
+        dx, dy = float(c[K.SEP] * math.cos(c[K.SEPA])), float(c[K.SEP] * math.sin(c[K.SEPA]))
+        return [(x + dx, y + dy), (x - dx, y - dy)]
 
     @staticmethod
     def _fibre_weight(f: dict) -> float:
@@ -602,10 +612,13 @@ class FibroblastSim(SimBase):
     def get_ground_truth(self) -> dict:
         """Position, shape and cytoskeleton of all cells, and the state of the perturbations."""
         cells = []
-        for i, c in enumerate(self._cells):
+        for c in self._cells:
             n = {t: self._count(c, t) for t in FIBRE_TYPES.values()}
             cells.append({
-                "id": i,
+                "id": c["id"],
+                "mother": c["mother"],
+                "phase": c["phase"],
+                "nuclei": [[round(x, 1), round(y, 1)] for x, y in c["nuclei"]],
                 "cx": round(c["cx"], 1),
                 "cy": round(c["cy"], 1),
                 "angle_deg": round(math.degrees(c["angle"]), 1),

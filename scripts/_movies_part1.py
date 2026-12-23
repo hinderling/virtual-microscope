@@ -437,15 +437,36 @@ def movie_dictyostelium(seed: int = 0) -> list[np.ndarray]:
 
 # ── 9. fibroblast ────────────────────────────────────────────────────────────
 
+def _fibroblast_division_site(make, dt: float, frames: int) -> tuple[float, float]:
+    """Where a cell will divide while the movie runs, found in a twin of the simulation."""
+    sim = make()
+    spot = (256.0, 256.0)
+    for _ in range(int(0.45 * frames)):
+        sim.step(dt=dt)
+        for c in sim.get_ground_truth()["cells"]:
+            if c["phase"] == "rounding":
+                spot = float(c["cx"]), float(c["cy"])
+    return spot
+
+
 def movie_fibroblast(seed: int = 0) -> list[np.ndarray]:
-    """40x Nomarski DIC migrating fibroblasts -> DAPI+Phalloidin + 15% uniaxial stretch remodeling."""
+    """Nomarski DIC of crawling fibroblasts; one rounds up and divides while DAPI + phalloidin fade in."""
     from virtual_microscope.backends.fibroblast import create_sim
 
+    n_frames, dt = 96, 0.42
+
+    def make():
+        sim = create_sim(world_size=512, seed=seed, internal_scale=4)
+        sim.auto_step = False
+        sim.current_objectiv = 20
+        sim._dof = sim._dof_table.get(20, 4.0)
+        return sim
+
     stop_realtime_engine()
-    sim = create_sim(world_size=512, n_cells=20, seed=seed, internal_scale=4)
-    sim.auto_step = False
-    sim.current_objectiv = 20
-    sim._dof = sim._dof_table.get(20, 4.0)
+    x, y = _fibroblast_division_site(make, dt, n_frames)
+    sim = make()
+    # Keep the field of view (256 um) inside the simulated area
+    sim.camera_offset = np.clip(np.array([x, y]) - 256.0, -128.0, 128.0)
 
     dapi0 = snap_mode(sim, mode=1, exposure=60.0, intensity=1.0)
     actin0 = snap_mode(sim, mode=2, exposure=60.0, intensity=1.0)
@@ -453,13 +474,11 @@ def movie_fibroblast(seed: int = 0) -> list[np.ndarray]:
     actin_lo, actin_hi = float(np.percentile(actin0, 0.5)), max(20.0, float(np.percentile(actin0, 99.92)))
 
     frames: list[np.ndarray] = []
-    for i in range(96):
-        if i == 32:
-            sim.state_devices["Stretch"] = {"label": "15%"}
+    for i in range(n_frames):
         if i > 0:
-            sim.step(dt=0.8 if i < 32 else 1.0)
+            sim.step(dt=dt)
         dic = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0, intensity=1.0))
-        alpha = smoothstep(22, 32, i)
+        alpha = smoothstep(34, 46, i)
         if alpha <= 0.0:
             frames.append(dic)
             continue

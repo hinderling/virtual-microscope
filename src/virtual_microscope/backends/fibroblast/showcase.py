@@ -15,13 +15,11 @@ _PHALLOIDIN_GREEN = (30, 238, 55)
 def create_showcase_images(seed: int = 0) -> list[np.ndarray]:
     """Return 4 visually compelling 512x512 RGB images of live migrating fibroblasts.
 
-    Uses 20x wide-FOV framing (256 um FOV -> 2 px/um) matching a 40x sCMOS field
-    with ~7-9 elongated migrating fibroblasts filling the view:
-      1. Nomarski DIC showing sculpted spindles, ruffled lamellipodia, radiating
-         filopodia, smooth oval nuclei with 3D nucleoli, and perinuclear vesicles
-      2. DAPI nuclei (blue-cyan) with chromatin mottling and dark nucleolar voids
-      3. Phalloidin F-actin (green) substrate-anchored stress fibers & focal adhesions
-      4. Composite DAPI + phalloidin epifluorescence merge
+    One field of view (256 um) in all channels:
+      1. Nomarski DIC: flat lamellae, granular bodies, tails, a cell in mitosis if one is near
+      2. DAPI (blue-cyan): chromatin, bright chromocentres, dark nucleoli
+      3. Phalloidin (green): stress fibers, cortical bundles, branched network at the fronts
+      4. Merge of DAPI and phalloidin
     """
     from virtual_microscope.backends.fibroblast import create_sim
 
