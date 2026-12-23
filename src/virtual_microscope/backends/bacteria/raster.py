@@ -16,9 +16,9 @@ FINE = 3                    # sub-segments per chain segment
 LOBES = 8                   # nucleoid lobes that can be told apart in a filament
 
 # Columns of the per-cell table
-(G_RADIUS, G_AXIS, G_PINCH, G_BULGE, G_LEVEL, G_TEX_SHIFT, G_TEX_PHASE, G_WOBBLE,
- G_DNA, G_LOBE_LEN, G_LOBE_WID, G_ROUGH, G_INC_U, G_INC_V, G_INC_R, G_INC_AMP, G_MOTTLE) = range(17)
-N_COLUMNS = 17
+(G_RADIUS, G_AXIS, G_PINCH, G_LEVEL, G_TEX_SHIFT, G_TEX_PHASE, G_WOBBLE,
+ G_DNA, G_LOBE_LEN, G_LOBE_WID, G_ROUGH, G_INC_U, G_INC_V, G_INC_R, G_INC_AMP, G_MOTTLE) = range(16)
+N_COLUMNS = 16
 
 PHASE, CYTOPLASM, DNA = 0, 1, 2
 
@@ -121,8 +121,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
         axis = geom[c, G_AXIS]
         if level <= 0.0 and what != DNA:
             continue
-        bulge = geom[c, G_BULGE]
-        rm = r0 * 1.06 + bulge + 0.3 / fine
+        rm = r0 * 1.06 + 0.3 / fine
         x0 = int(np.floor((axes[c, :, 0].min() - rm - ox) * fine))
         x1 = int(np.ceil((axes[c, :, 0].max() + rm - ox) * fine)) + 1
         y0 = int(np.floor((axes[c, :, 1].min() - rm - oy) * fine))
@@ -184,8 +183,6 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
                 if pinch > 0.0 and e < r:
                     # Two daughter poles facing each other at the middle
                     r += pinch * (np.sqrt(max(r * r - (r - e) ** 2, 0.0)) - r)
-                if bulge > 0.0:
-                    r += bulge * np.exp(-6.0 * e * e)
                 # Mean over the width of the sample (two Gauss points): edges stay smooth
                 # at any position, although the chord ends with a vertical slope
                 d = np.sqrt(d2)
@@ -207,7 +204,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
                         if abs(a) >= 1.0:
                             continue
                         b = (vv - lobes[c, q, 1]) / lw
-                        g = 1.0 - a * a * a * a - b * b
+                        g = 1.0 - abs(a) ** 2.5 - b * b
                         if g > 0.0:
                             nuc = max(nuc, np.sqrt(g))
                 if what == PHASE:

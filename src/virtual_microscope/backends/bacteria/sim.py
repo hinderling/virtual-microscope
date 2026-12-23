@@ -344,12 +344,12 @@ class BacteriaSim(SimBase):
         although every daughter inherits exactly half of its mother.
         """
         sf = np.asarray(size_factor, dtype=np.float64)
-        noise = rng.normal(0.0, 0.10, sf.shape)
+        noise = rng.normal(0.0, 0.13, sf.shape)
         return np.clip(1.0 + 1.0 / np.maximum(sf, 0.3) + noise, 1.5, 2.7)
 
     def _draw_cycle(self, n: int) -> np.ndarray:
         t = self.division_time
-        return np.clip(self.rng.normal(t, 0.18 * t, n), 0.55 * t, 1.65 * t)
+        return np.clip(self.rng.normal(t, 0.20 * t, n), 0.5 * t, 1.7 * t)
 
     def set_well_boundary(self, boundary) -> None:
         """Attach a physical PlateSpec well boundary and confine initial rods."""
@@ -686,8 +686,11 @@ class BacteriaSim(SimBase):
         rate = np.where(self.alive, growth, 0.0)
         if n_alive >= self.max_cells:
             return np.zeros(len(rate))
-        crowded = (n_alive / float(self.max_cells)) ** 2
-        rate *= max(0.55, 1.0 - 0.45 * crowded) if self.chemostat_mode else max(0.08, 1.0 - crowded)
+        if self.chemostat_mode:
+            # What flows in feeds only so many cells: growth slows as the field fills up
+            rate /= 1.0 + (n_alive / (1.15 * self._chemostat_target)) ** 4
+        else:
+            rate *= max(0.08, 1.0 - (n_alive / float(self.max_cells)) ** 2)
         if self.chemostat_mode and getattr(self, "_well_boundary", None) is not None:
             # A closed well has no outflow: the culture runs into stationary phase
             room = min(float(self.max_cells) * 0.85, self._chemostat_target * 2.2)
@@ -740,7 +743,7 @@ class BacteriaSim(SimBase):
         over = max(0.0, n_held / room - 1.0)
         if getattr(self, "_well_boundary", None) is None:
             n_free = int(np.count_nonzero(~held))
-            goal = 2.0 + float(np.clip(60.0 * (n_free / (0.38 * self._chemostat_target) - 1.0), 0.0, 45.0))
+            goal = 2.0 + float(np.clip(40.0 * (n_free / (0.38 * self._chemostat_target) - 1.0), 0.0, 25.0))
             # The pump changes its speed slowly, so nobody is ever jerked along
             self._perfusion += (goal - self._perfusion) * _relax(dt, 4.0)
         else:
@@ -875,7 +878,7 @@ class BacteriaSim(SimBase):
         even = (bits - 3.5) / 8.0 * 0.86
         f = _smoothstep(self._cold_elongation / 1.6)[:, None]
         along = (normal * (1.0 - f) + even * f) * length[:, None]
-        size = length / (1.0 + self._cold_elongation) * (1.0 - 0.5 * phase) * 0.185
+        size = length / (1.0 + self._cold_elongation) * (1.0 - 0.5 * phase) * 0.215
         if dt is None:
             rate = 1.0
         else:
@@ -902,14 +905,14 @@ class BacteriaSim(SimBase):
             self.alive[i] = False
             self._limit[i] = self.rng.uniform(25.0, 90.0)     # s until the ghost comes off
             self._shed_fragments(i)
-        # The wall gives way at the future septum and a bulge appears before the end
-        swell = 0.40 * _smoothstep((self._damage / np.maximum(self._limit, 1e-6) - 0.5) / 0.5) * self.alive
+        # The wall gives way near the middle: a blister appears there before the end
+        swell = 0.62 * _smoothstep((self._damage / np.maximum(self._limit, 1e-6) - 0.45) / 0.55) * self.alive
         dead = ~self.alive
         if np.any(dead):
             self._death_age[dead] += dt
             age = self._death_age[dead]
             self._ghost[dead] = _smoothstep((age - 0.3) / self._LYSIS_TIME)
-            swell[dead] = 0.30 * _smoothstep(age / 0.7) * (1.0 - _smoothstep((age - 0.9) / 2.5))
+            swell[dead] = 0.58 * _smoothstep(age / 0.7) * (1.0 - _smoothstep((age - 1.0) / 2.5))
             self._let_go(dead & (self.colony_id >= 0) & (self._death_age > self._limit))
         self._bulge += (swell - self._bulge) * _relax(dt, 0.35)
 
@@ -973,7 +976,7 @@ class BacteriaSim(SimBase):
             self._dapi_goal[k] = np.clip(self._dapi_cell_factor[k] * np.exp(rng.normal(0.0, 0.10)), 0.68, 1.45)
             if self.colony_id[k] >= 0:
                 # New poles are not joined: neighbours and glass make the pair fold
-                self._hinge[k] += float(rng.normal(0.0, 0.30))
+                self._hinge[k] += float(rng.normal(0.0, 0.20))
         # Aggregates stay at the old pole they sit on; the other daughter starts clean
         # and may collect its own, at its old pole
         clean = j if self._inclusion_pole[i] < 0 else i

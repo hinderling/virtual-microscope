@@ -52,7 +52,7 @@ def _filtered_noise(n: int, rng, transfer) -> np.ndarray:
 class BacteriaRenderer:
     """Camera pictures (float32, about 0..255, without noise) of a ``BacteriaSim``."""
 
-    PHASE_BG = 118.0        # grey level of empty medium
+    PHASE_BG = 128.0        # grey level of empty medium
     GFP_BG = 5.0
     GFP_GAIN = 215.0        # per µm of cytoplasm at expression level 1
     DAPI_BG = 3.5
@@ -84,13 +84,13 @@ class BacteriaRenderer:
         r = np.clip(rng.lognormal(np.log(0.17), 0.35, n), 0.08, 0.5)
         a = 1.5 * r * rng.uniform(0.15, 1.1, n) * np.where(rng.random(n) < 0.85, 1.0, -0.8)
         parts = [np.stack([x, y, r, a], 1)]
-        for _ in range(int(area / 5200.0)):
+        for _ in range(int(area / 3000.0)):
             m = int(rng.integers(3, 12))
             walk = np.cumsum(rng.normal(0.0, 0.27, (m, 2)), axis=0)
             q = np.empty((m, 4))
             q[:, :2] = walk + rng.uniform(-20, self._world_size + 20, 2)
             q[:, 2] = np.clip(rng.lognormal(np.log(0.24), 0.4, m), 0.1, 0.7)
-            q[:, 3] = q[:, 2] * rng.uniform(0.3, 1.2, m)
+            q[:, 3] = q[:, 2] * rng.uniform(0.5, 1.6, m)
             parts.append(q)
         s = np.concatenate(parts)
         self._speck = s
@@ -175,13 +175,12 @@ class BacteriaRenderer:
         # Constriction of the last 35 % of the cycle, ending as two complete poles
         t = np.clip((phase - 0.65) / 0.35, 0.0, 1.0)
         g[:, raster.G_PINCH] = t * t * (3.0 - 2.0 * t)
-        g[:, raster.G_BULGE] = sim._bulge[vis]
         g[:, raster.G_TEX_SHIFT] = sim._texture_shift[vis]
         g[:, raster.G_TEX_PHASE] = sim._texture_phase[vis] + 0.45 * sim._time
         g[:, raster.G_WOBBLE] = sim._wobble[vis]
         dna = sim._dapi_cell_factor[vis]
         g[:, raster.G_LOBE_LEN] = sim._lobe_len[vis] * (1.0 + 0.5 * ghost)
-        g[:, raster.G_LOBE_WID] = 0.70 * g[:, raster.G_RADIUS]
+        g[:, raster.G_LOBE_WID] = 0.68 * g[:, raster.G_RADIUS]
         g[:, raster.G_ROUGH] = 1.0
         half = 0.5 * g[:, raster.G_AXIS]
         g[:, raster.G_INC_U] = sim._inclusion_pole[vis] * (half - 0.05)
@@ -261,10 +260,30 @@ class BacteriaRenderer:
             b = f["glow"][j] * f["amount"][j] * f["fresh"][j]
         keep_i, keep_j = a != 0.0, b != 0.0
         i, j, a, b = i[keep_i], j[keep_j], a[keep_i], b[keep_j]
-        return (np.r_[s[i, 0], f["x"][j]], np.r_[s[i, 1], f["y"][j]],
-                np.r_[self._speck_z[i], f["z"][j]] - focus,
-                np.r_[s[i, 2], f["r"][j]], np.r_[self._speck_squash[i], f["squash"][j]],
-                np.r_[self._speck_angle[i], f["angle"][j]], np.r_[a, b])
+        c, cx, cy, cz, cr, amount = self._blisters(sim, what, ox, oy, fw, fh)
+        return (np.r_[s[i, 0], f["x"][j], cx], np.r_[s[i, 1], f["y"][j], cy],
+                np.r_[self._speck_z[i], f["z"][j], cz] - focus,
+                np.r_[s[i, 2], f["r"][j], cr], np.r_[self._speck_squash[i], f["squash"][j], np.ones(len(c))],
+                np.r_[self._speck_angle[i], f["angle"][j], np.zeros(len(c))], np.r_[a, b, amount])
+
+    @staticmethod
+    def _blisters(sim, what, ox, oy, fw, fh):
+        """Membrane bulging out of the torn wall of cells that are about to burst."""
+        c = np.flatnonzero((sim._bulge > 0.03) & (sim.x > ox - 5) & (sim.x < ox + fw + 5)
+                           & (sim.y > oy - 5) & (sim.y < oy + fh + 5))
+        r = sim._bulge[c]
+        # beside the axis, on the side given by a trait of the cell, near the middle
+        k = sim._nodes.shape[1] // 2
+        at, t = sim._nodes[c, k], sim._nodes[c, k + 1, :2] - sim._nodes[c, k - 1, :2]
+        t = t / (np.hypot(t[:, 0], t[:, 1])[:, None] + 1e-9)
+        off = np.where(sim._spin[c] > 0, 1.0, -1.0)
+        off = off * (0.5 * sim._cell_widths(c) - 0.1 * r)
+        fill = 1.15 * r * (1.0 - 0.75 * sim._ghost[c])
+        if what == raster.CYTOPLASM:
+            fill = fill * sim._gfp_levels(c)
+        elif what == raster.DNA:
+            fill = fill * 0.08
+        return c, at[:, 0] - t[:, 1] * off, at[:, 1] + t[:, 0] * off, at[:, 2], r, fill
 
     @staticmethod
     def _padded(ox, oy, scale, shape):
@@ -304,20 +323,19 @@ class BacteriaRenderer:
         return np.clip((self.DAPI_BG + self.DAPI_GAIN * img) * self._dust(shape)[1], 0.0, 255.0)
 
     def _draw_disks(self, sim, img, ox, oy, scale, value) -> None:
-        """Paper disks soaked with antibiotic: opaque, with a frayed edge."""
+        """Paper disks soaked with antibiotic: opaque, fibrous, lying above the focal plane."""
         h, w = img.shape
         for cx, cy, r, _ in sim._antibiotic_disks:
             x, y = (cx - ox) * scale, (cy - oy) * scale
             rad = r * scale
-            if x + rad < -20 or y + rad < -20 or x - rad > w + 20 or y - rad > h + 20:
+            if x + rad < -40 or y + rad < -40 or x - rad > w + 40 or y - rad > h + 40:
                 continue
             yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
             a = np.arctan2(yy - y, xx - x)
-            fray = 0.02 * np.sin(23 * a + 1) + 0.015 * np.sin(57 * a) + 0.02 * np.sin(11 * a + 2)
-            d = rad * (1.0 + fray) - np.hypot(xx - x, yy - y)
-            cover = np.clip(d / (1.2 * scale) + 0.5, 0.0, 1.0)
-            fibres = self._glass_texture(ox * 3, oy * 3, scale, (h, w)) * 400.0
-            img += cover * (value + fibres - img)
+            rough = sum(np.sin(k * a + 1.7 * k * k) / k ** 0.7 for k in (3, 5, 8, 13, 21, 34)) * 0.45
+            d = (rad - np.hypot(xx - x, yy - y)) / scale + rough      # µm inside the edge
+            cover = 1.0 / (1.0 + np.exp(np.clip(-d / 0.8, -30.0, 30.0)))
+            img += cover * (value - img)
 
     def render_transmitted_fields(self, sim, ox, oy, scale, shape):
         """Optical path of the sample for the rig's own condenser optics."""
