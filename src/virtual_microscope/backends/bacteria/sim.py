@@ -258,12 +258,12 @@ class BacteriaSim(SimBase):
         rng = self.rng
         w = float(self.width)
         # A few big colonies and many small ones, the largest in the middle of the field
-        sizes, left, share = [], n_stuck, 0.30
+        sizes, left, share = [], n_stuck, 0.27 * min(1.0, 220.0 / max(n_stuck, 1)) ** 0.6
         while left > 0:
             s = int(np.clip(round(left * share * rng.uniform(0.7, 1.2)), 1, left))
             sizes.append(s)
             left -= s
-            share *= 0.93
+            share *= 0.95
         spots = [(0.5 * w + rng.uniform(-9, 3), 0.5 * w + rng.uniform(-4, 9))]
         reach = [2.2 + 1.35 * np.sqrt(sizes[0])] if sizes else [0.0]
         for k, s in enumerate(sizes[1:], start=1):
@@ -273,11 +273,12 @@ class BacteriaSim(SimBase):
                     d = rng.uniform(16, 34) if k <= 2 else rng.uniform(34, 62)
                     a = rng.uniform(0, 2 * np.pi)
                     q = (0.5 * w + d * np.cos(a), 0.5 * w + d * np.sin(a))
-                elif k <= 10:    # and of a 20x lens
-                    q = tuple(0.5 * w + rng.uniform(-min(125.0, 0.5 * w - 12), min(125.0, 0.5 * w - 12), 2))
+                elif k <= 7:     # and of a 20x lens
+                    d = min(125.0, 0.5 * w - 12)
+                    q = tuple(0.5 * w + rng.uniform(-d, d, 2))
                 else:
                     q = tuple(rng.uniform(12, w - 12, 2))
-                if all(np.hypot(q[0] - c[0], q[1] - c[1]) > r + b + (2.5 if k <= 4 else 14.0) for c, b in zip(spots, reach)):
+                if all(np.hypot(q[0] - c[0], q[1] - c[1]) > r + b + (2.5 if k <= 4 else 22.0) for c, b in zip(spots, reach)):
                     break
             spots.append(q)
             reach.append(r)

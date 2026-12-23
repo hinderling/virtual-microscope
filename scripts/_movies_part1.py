@@ -98,7 +98,7 @@ def _center_camera(sim, wx: float, wy: float) -> None:
 def movie_bacteria(seed: int = 0) -> list[np.ndarray]:
     """E. coli at 100x: microcolonies divide, push and bend while swimmers pass above them.
 
-    One generation at 37 °C. Phase contrast first, then a slow cross-fade into the
+    More than a generation at 37 °C. Phase contrast first, then a slow cross-fade into the
     composite with GFP and DAPI nucleoids.
     """
     from virtual_microscope.backends.bacteria import create_sim
@@ -113,14 +113,14 @@ def movie_bacteria(seed: int = 0) -> list[np.ndarray]:
     for _ in range(120):
         sim.step(dt=0.1)
 
-    n_frames = 200
+    n_frames = 240
     frames: list[np.ndarray] = []
     for i in range(n_frames):
         if i > 0:
-            sim.step(dt=0.1)
+            sim.step(dt=0.12)
         phase = snap_mode(sim, mode=0, exposure=50.0, intensity=1.0)
         gray = to_rgb_gray(phase)
-        alpha = smoothstep(95, 125, i)
+        alpha = smoothstep(130, 160, i)
         if alpha <= 0.0:
             frames.append(gray)
             continue

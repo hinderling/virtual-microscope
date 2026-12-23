@@ -201,7 +201,7 @@ def paint(sheets, slot, heights, axes, geom, lobes, ox, oy, scale, ss, what, til
                 # Nucleoid: a ragged, lobed body that keeps away from wall and poles
                 nuc = 0.0
                 if dna > 0.0:
-                    vv = v + 0.10 * tex * rough
+                    vv = v + 0.05 * tex * rough
                     for q in range(LOBES):
                         a = (u - lobes[c, q, 0]) / ll
                         if abs(a) >= 1.0:
