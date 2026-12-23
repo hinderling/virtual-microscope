@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 
 from .cells import OptogeneticCell, Population, well_sdf
-from .optics import Optics, blur
+from .optics import Optics, grime, haze
 from .render import CellRenderer, ZernikeEngine
 from virtual_microscope.base import ModularOpticsMixin
 from virtual_microscope.pipeline.spectral import SampleFluorophore
@@ -95,7 +95,7 @@ class OptoErkSim(ModularOpticsMixin):
 
     def __init__(
         self,
-        n_cells: int = 20,
+        n_cells: int = 45,
         well_size: float = 2048.0,
         n_wells: int | tuple[int, int] = 2,
         well_gap: float = 256.0,
@@ -104,6 +104,7 @@ class OptoErkSim(ModularOpticsMixin):
         seed: int = 0,
         sensor_size: int = SENSOR_SIZE,
         max_cells_per_well: int | None = None,
+        turnover: float = 1.0,
     ):
         """
         Args:
@@ -116,7 +117,11 @@ class OptoErkSim(ModularOpticsMixin):
             base_radius: Mean cell radius (um).
             seed: Deterministic population and noise seed.
             sensor_size: Camera sensor side in pixels (default 512).
+            turnover: Pace of life: scales how often cells divide, die (which sends ERK waves
+                through their neighbours) and fire on their own.  0 gives a quiet culture with a
+                constant number of cells, e.g. to calibrate a light response.
         """
+        self.turnover = float(turnover)
         self.well_size = float(well_size)
         self.well_half = self.well_size / 2.0
         self.well_gap = float(well_gap)
@@ -156,8 +161,7 @@ class OptoErkSim(ModularOpticsMixin):
         cells_per_well = max(1, int(round(n_cells * fields)))
         if max_cells_per_well is not None:
             cells_per_well = min(cells_per_well, max(1, int(max_cells_per_well)))
-        self.cells_per_well = cells_per_well
-        self.n_cells = self.cells_per_well * self.n_wells
+        self.cells_per_well = cells_per_well      # as seeded; divisions and deaths change the number
 
         # Device-facing state
         self.state_devices: dict = {}
@@ -168,18 +172,6 @@ class OptoErkSim(ModularOpticsMixin):
         self.current_objective = "10x"
         self.binning = 1
         self.slm_affine: np.ndarray | None = None   # 2x3 SLM -> sensor affine
-
-        # Static substrate debris (phase contrast only): ~2 particles per 10x FOV (capped for large plates)
-        drng = np.random.default_rng(seed + 900)
-        n_debris = min(600, max(1, int(round(2 * self.width * self.height / FIELD_UM ** 2))))
-        debris = np.column_stack(
-            [
-                drng.uniform(0, self.width, n_debris),
-                drng.uniform(0, self.height, n_debris),
-                drng.uniform(1.0, 3.0, n_debris),
-            ]
-        )
-        self._debris = debris
 
         # Per-channel optics (diffraction-limited PSF matched to sensor noise)
         fluo = dict(
@@ -325,41 +317,79 @@ class OptoErkSim(ModularOpticsMixin):
 
     def _populate(self) -> None:
         """Seed the wells with cells that have already been crawling for a while."""
-        n = self.n_cells
-        seeds = np.array([self._rng.randint(0, 10000) for _ in range(n)])
+        n = self.cells_per_well * self.n_wells
+        seeds = self._rng.randint(0, 1 << 31, n)
         base_r = self.base_radius * self._rng.uniform(0.76, 1.24, n)
-        self.cell_well = np.repeat(np.arange(self.n_wells), self.cells_per_well)
+        cell_well = np.repeat(np.arange(self.n_wells), self.cells_per_well)
         self.population = pop = Population(
-            self._seed_positions(base_r), seeds, base_r, self.base_radius, self.cell_well,
-            self.wells, self.well_half, self.corner_radius, self._seed,
+            self._seed_positions(base_r, cell_well), seeds, base_r, self.base_radius, cell_well,
+            self.wells, self.well_half, self.corner_radius, self._seed, self.turnover,
         )
-        # The population owns these arrays and updates them in place
-        self.centers, self.velocities, self.radii = pop.centers, pop.velocities, pop.radii
-        self.signals, self.angles = pop.signals, pop.angles
-        self._cells = [OptogeneticCell(pop, i) for i in range(n)]
-        self.renderer = CellRenderer(pop, debris=self._debris)
+        self._cell_views: tuple = (-1, [])
+        self.renderer = CellRenderer(pop, seed=self._seed)
         self.renderer.draw_walls = self._draw_walls
         self.time = 0.0
         self._step_count = 0
 
-    def _seed_positions(self, base_r: np.ndarray, min_gap: float = 2.0, max_attempts: int = 500) -> np.ndarray:
-        """Rejection-sample positions inside each well without overlaps."""
-        placed = np.empty((self.n_cells, 2), dtype=np.float64)
-        for i, (radius, w) in enumerate(zip(base_r, self.cell_well)):
-            lim = self.well_half - radius - min_gap
-            cand = self.wells[w]
-            for _ in range(max_attempts):
-                cand = self.wells[w] + self._rng.uniform(-lim, lim, 2)
-                if self.well_distance(cand[0], cand[1], w) > -(radius + min_gap):
-                    continue
-                d = cand - placed[:i]
-                if np.all(np.hypot(d[:, 0], d[:, 1]) >= radius + base_r[:i] + min_gap):
-                    break
-            placed[i] = cand
+    def _seed_positions(self, base_r: np.ndarray, cell_well: np.ndarray) -> np.ndarray:
+        """Cells the way they are found a day after plating: islands of all sizes, pairs and loners.
+
+        A new cell either settles on its own or next to one that is already there (its offspring),
+        preferably where it touches several.  Large islands therefore attract more cells.
+        """
+        rng = self._rng
+        placed = np.empty((len(base_r), 2), dtype=np.float64)
+        for w in range(self.n_wells):
+            rows = np.flatnonzero(cell_well == w)
+            xy, rad = np.empty((len(rows), 2)), 0.92 * base_r[rows]
+            for n, r in enumerate(rad):
+                lim = self.well_half - r - 2.0
+                best, score = None, -np.inf
+                for attempt in range(60):
+                    if n and rng.uniform() < 0.72 and attempt < 40:
+                        k, a = rng.randint(n), rng.uniform(0.0, 2.0 * np.pi)
+                        cand = xy[k] + (r + rad[k]) * rng.uniform(0.98, 1.1) * np.array([np.cos(a), np.sin(a)])
+                    else:                       # the first islands lie where the stage starts
+                        cand = rng.uniform(-lim, lim, 2) if n > 2 else rng.uniform(-1.0, 1.0, 2) * min(lim, 110.0)
+                    if well_sdf(cand[0], cand[1], self.well_half, self.corner_radius)[0] > -(r + 2.0):
+                        continue
+                    gap = np.hypot(*(xy[:n] - cand).T) - (rad[:n] + r)
+                    if n and gap.min() < -0.12 * r:
+                        if best is None:
+                            best, score = cand, -1e6          # crowded well: better too close than nowhere
+                        continue
+                    touching = float((gap < 0.3 * r).sum())
+                    if touching > score:
+                        best, score = cand, touching
+                    if attempt >= 5 and score >= 0:
+                        break
+                xy[n] = best if best is not None else cand
+            placed[rows] = self.wells[w] + xy
         return placed
 
+    # Ground truth.  Rows belong to living cells and change when others divide or die;
+    # ``cell_ids`` follow a cell for life and ``lineage`` records who came from whom.
+    n_cells = property(lambda self: self.population.n)
+    centers = property(lambda self: self.population.centers)
+    velocities = property(lambda self: self.population.velocities)
+    radii = property(lambda self: self.population.radii)
+    signals = property(lambda self: self.population.signals)
+    angles = property(lambda self: self.population.angles)
+    cell_well = property(lambda self: self.population.cell_well)
+    cell_ids = property(lambda self: self.population.ids)
+    lineage = property(lambda self: self.population.lineage)
+
+    @property
+    def _cells(self) -> list[OptogeneticCell]:
+        """One view per living cell, in row order."""
+        pop = self.population
+        if self._cell_views[0] != pop.version:
+            known = {c.id: c for c in self._cell_views[1]}
+            self._cell_views = (pop.version, [known.get(i) or OptogeneticCell(pop, i) for i in pop.ids.tolist()])
+        return self._cell_views[1]
+
     def step(self, dt: float = 0.05) -> None:
-        """Advance crawling, contacts, retraction fibres and ERK signalling."""
+        """Advance crawling, contacts, divisions, deaths and ERK signalling."""
         self.time += dt
         self._step_count += 1
         self.population.step(dt)
@@ -397,9 +427,8 @@ class OptoErkSim(ModularOpticsMixin):
 
     def _deliver_sensor_mask(self, mask: np.ndarray | None) -> None:
         """Deliver a sensor-space SLM pulse to cells inside the current FOV."""
+        self.population.lit[:] = False
         if mask is None or not np.any(mask):
-            for c in self._cells:
-                c.is_stimulated = False
             return
         sensor = self.slm_on_sensor(mask)
         origin = tuple(self.view_origin)
@@ -412,11 +441,7 @@ class OptoErkSim(ModularOpticsMixin):
             & (self.centers[:, 1] + reach > origin[1])
             & (self.centers[:, 1] - reach < origin[1] + fov)
         )
-        for i, c in enumerate(self._cells):
-            if near[i]:
-                c.stimulate(sensor, origin=origin, scale=scale)
-            else:
-                c.is_stimulated = False
+        self.population.illuminate(np.flatnonzero(near), sensor, origin=origin, scale=scale)
 
     def stimulate(self, mask: np.ndarray | None) -> None:
         """Directly deliver a sensor-space SLM stimulation pulse (ignores LED gate)."""
@@ -431,8 +456,7 @@ class OptoErkSim(ModularOpticsMixin):
         remains exact.
         """
         if not self.stim_light_on:
-            for c in self._cells:
-                c.is_stimulated = False
+            self.population.lit[:] = False
             return
 
         if mask is not None and mask.shape != (self.sensor_size, self.sensor_size):
@@ -550,7 +574,7 @@ class OptoErkSim(ModularOpticsMixin):
         sigma = (0.58 * (scale ** 0.5) + abs(defocus)) / float(b)
         if sigma > 0.05:
             img = cv2.GaussianBlur(img, (0, 0), sigma)
-        return img + np.float32(0.07) * blur(img, 7.0 * scale)
+        return haze(img, scale, 0.07) * grime(img.shape)
 
     def _render_cyan_stim(
         self,
@@ -661,7 +685,6 @@ class OptoErkSim(ModularOpticsMixin):
             fields = (self.well_size / FIELD_UM) ** 2
             self.cells_per_field = int(n_cells)
             self.cells_per_well = max(1, int(round(n_cells * fields)))
-            self.n_cells = self.cells_per_well * self.n_wells
         self._rng = np.random.RandomState(self._seed)
         self._spectral_rng = np.random.default_rng(self._seed + 41009)
         self._tx_fields_cache = None

@@ -1,19 +1,24 @@
 """Behaviour of the erk_ktr backend.
 
 ``TestPreserved`` pins what experiments rely on (written against the original
-star-polygon cells, kept unchanged by the crawling rework): the signalling step
-response, local stimulation, determinism, reset, containment and the C/N readout.
+star-polygon cells and kept since): the signalling step response, local stimulation,
+determinism, reset, containment and the C/N readout.
+
+Most tests compare rows of the population over time.  They run with ``turnover=0``, a culture in
+which no cell divides, dies or fires on its own; ``TestLifeCycle`` covers the default.
 """
+import cv2
 import numpy as np
 import pytest
 
-from virtual_microscope.backends.erk_ktr import cn_ratio, create_sim, detect_nuclei
+from virtual_microscope.backends.erk_ktr import cells as cl
+from virtual_microscope.backends.erk_ktr import cn_ratio, create_sim, detect_nuclei, life
 
 DT = 0.05
 
 
 def make(n_cells=20, seed=5, warm=0.0, **kw):
-    sim = create_sim(n_cells=n_cells, well_size=1024.0, n_wells=1, seed=seed, **kw)
+    sim = create_sim(n_cells=n_cells, well_size=1024.0, n_wells=1, seed=seed, **{"turnover": 0.0, **kw})
     run(sim, warm)
     return sim
 
@@ -87,10 +92,7 @@ class TestPreserved:
         vis, _ = on_sensor(sim)
         start = sim.centers.copy()
         for _ in range(20):
-            mask = np.zeros((512, 512), np.uint8)
-            for x, y in on_sensor(sim)[1][vis]:
-                mask[max(0, int(y) - 45):int(y) + 45, max(0, int(x)):int(x) + 45] = 255
-            sim.stimulate(mask)
+            sim.stimulate(right_sides(sim))        # (boxes would also hit the neighbours in an island)
             run(sim, 1.0)
         dx = (sim.centers - start)[:, 0]
         assert 20.0 < dx[vis].mean() < 65.0
@@ -120,7 +122,9 @@ class TestPreserved:
         x = on_sensor(sim)[1][:, 0][[c.is_stimulated for c in sim._cells]]
         assert len(x) and np.all((x > 200 - 60) & (x < 300 + 60))
 
-    def test_determinism_and_reset(self):
+    @pytest.mark.parametrize("turnover", [0.0, 1.0])
+    def test_determinism_and_reset(self, turnover):
+        make = lambda: globals()["make"](turnover=turnover)
         a, b = make(), make()
         run(a, 5.0), run(b, 5.0)
         for m in (0, 1, 2, 4):
@@ -146,13 +150,12 @@ class TestPreserved:
     @pytest.mark.parametrize("corner", [60.0, 149.9])
     def test_cells_stay_inside_the_well(self, corner):
         sim = create_sim(n_cells=60, well_size=300.0, corner_radius=corner, n_wells=2, seed=1)
-        n = sim.n_cells
         for _ in range(12):
             sim.stimulate(np.full((512, 512), 255, np.uint8))
             run(sim, 1.0)
             for poly, w in zip(outlines(sim), sim.cell_well):
                 assert max(sim.well_distance(x, y, w) for x, y in poly) < 0.5
-        assert sim.n_cells == n and np.isfinite(sim.centers).all()
+        assert np.isfinite(sim.centers).all() and np.isfinite(sim.radii).all()
 
     def test_cn_ratio_tracks_the_signal(self):
         """The image readout follows the true reporter state, on the published calibration."""
@@ -188,7 +191,6 @@ class TestPreserved:
 
 def right_sides(sim):
     """Light pattern that covers the right-hand part of every cell on the sensor."""
-    import cv2
 
     mask = np.zeros((512, 512), np.uint8)
     for c in sim._cells:
@@ -202,7 +204,6 @@ def right_sides(sim):
 
 def raster(sim, scale=1.0):
     """Number of cells covering each pixel of the first well."""
-    import cv2
 
     size = int(1100 * scale)
     origin = sim.wells[0] - 550.0
@@ -268,27 +269,31 @@ class TestCrawling:
         assert np.allclose(coarse / fine, 1.0, atol=0.15)
 
     def test_tail_stretches_and_springs_back(self):
-        """Behind a moving cell the rear is held, drawn out, and then let go within seconds."""
-        sim = make(warm=1.0)
+        """Behind a moving cell the rear is held, drawn out, and then let go within seconds.
+
+        In an island a neighbour closes up behind the cell, so this looks at a sparse culture.
+        """
         half = np.zeros((512, 512), np.uint8)
         half[:, 256:] = 255
-        p = sim.population
-        rear = []
-        for k in range(500):
-            if k % 20 == 0:
-                sim.stimulate(half)
-            sim.step(DT)
-            rear.append(p.radii[:, 36:61].max(axis=1))        # -x side, away from the light
-        rear = np.array(rear)
-        moved = [i for i, c in enumerate(sim._cells) if c.is_stimulated and not c.is_rounded]
-        assert len(moved) >= 6
-        rear = rear[:, moved] / p.traits[moved, 0]
-        peak = rear.argmax(axis=0)
-        released = 0
-        for j, k in enumerate(peak):
-            later = rear[k:k + 120, j]
-            released += rear[k, j] > 1.25 and later.min() < 0.8 * rear[k, j]
-        assert released >= len(moved) // 3
+        moved = released = 0
+        for seed in (5, 1, 2, 3):
+            sim = make(n_cells=8, seed=seed, warm=1.0)
+            p = sim.population
+            rear = []
+            for k in range(500):
+                if k % 20 == 0:
+                    sim.stimulate(half)
+                sim.step(DT)
+                rear.append(p.radii[:, 36:61].max(axis=1))        # -x side, away from the light
+            free = p.cil[:, 36:61].max(axis=1) < 0.1
+            alone = [i for i, c in enumerate(sim._cells) if c.is_stimulated and free[i]]
+            rear = np.array(rear)[:, alone] / p.traits[alone, 0]
+            moved += len(alone)
+            for j, k in enumerate(rear.argmax(axis=0)):
+                later = rear[k:k + 120, j]
+                released += rear[k, j] > 1.25 and later.min() < 0.8 * rear[k, j]
+        assert moved >= 15
+        assert released >= moved // 3
 
     def test_tail_lets_go_under_one_sided_light(self):
         """Behind a moving cell the rear is held, drawn out, and then let go within seconds."""
@@ -315,7 +320,6 @@ class TestCrawling:
 
     def test_uniform_light_spreads_a_cell_evenly(self):
         """Light all over a cell gives a smooth broad margin, not a star."""
-        import cv2
 
         sim = make(warm=1.0)
         ok, _ = on_sensor(sim)
@@ -323,7 +327,9 @@ class TestCrawling:
             sim.stimulate(np.full((512, 512), 255, np.uint8))
             run(sim, 1.0)
         solid = []
-        for i in np.flatnonzero(ok):
+        alone = sim.population.cil.mean(axis=1) < 0.15            # borders between cells may be concave
+        assert (ok & alone).sum() >= 5
+        for i in np.flatnonzero(ok & alone):
             if not sim._cells[i].is_rounded:
                 pts = sim._cells[i].vertices_positions.astype(np.float32)
                 solid.append(cv2.contourArea(pts) / cv2.contourArea(cv2.convexHull(pts)))
@@ -409,20 +415,227 @@ class TestImage:
         assert 0.0 < diff[0] < diff[1] < diff[2]
 
     def test_lamella_is_thinner_than_the_body(self):
+        """In phase contrast a protruding margin is paler than the cell body, but darker than bare glass."""
         sim = make(seed=3, warm=5.0)
-        f = self.frame(sim)
-        empty = np.median(f)
-        i = next(k for k in np.argsort(np.hypot(*(sim.centers - sim.view_origin - 256 / sim.scale).T))
-                 if not sim._cells[k].is_rounded)
-        c = sim._cells[i]
-        near = lambda q: np.rint(((c.center + q * (c.vertices_positions - c.center)) - sim.view_origin) * sim.scale).astype(int)
-        val = lambda q: np.mean([f[y, x] for x, y in near(q) if 0 <= x < 512 and 0 <= y < 512])
-        assert val(0.45) < val(0.9) < empty
+        f, p = self.frame(sim), sim.population
+        empty = np.median(f[f > np.percentile(f, 60)])
+        body, lamella = [], []
+        for c in sim._cells:
+            flat = (p.sheet[c.index] > 0.6) & (p.cil[c.index] < 0.05)
+            at = lambda q: np.rint((c.center + q * (c.vertices_positions - c.center) - sim.view_origin) * sim.scale).astype(int)[flat]
+            for q, out in ((0.6, body), (0.92, lamella)):
+                xy = at(q)
+                xy = xy[np.all((xy >= 0) & (xy < 512), axis=1)]
+                out.extend(f[xy[:, 1], xy[:, 0]])
+        assert len(lamella) > 100
+        assert np.mean(body) < np.mean(lamella) - 3 and np.mean(lamella) < empty
 
     def test_detached_cells_are_bright(self):
-        sim = make(seed=5, n_cells=40)
-        i = next(k for k, c in enumerate(sim._cells) if c.is_rounded)
+        sim = make(seed=5, n_cells=40, turnover=1.0)
+        i = next(k for k, c in enumerate(sim._cells) if c.stage == "mitosis" and sim.population.state[k, cl.SPREAD] < 0.05)
         sim.stage[:] = sim.centers[i] - sim.wells[0]
         f = self.frame(sim)
         x, y = np.rint((sim.centers[i] - sim.view_origin) * sim.scale).astype(int)
         assert f[y - 4:y + 5, x - 4:x + 5].mean() > 1.3 * np.median(f)
+
+
+def teeth(r, tol=0.15):
+    """Longest run of outline vertices of any cell that alternate in and out by more than ``tol`` um."""
+    d = r - 0.5 * (np.roll(r, 1, axis=1) + np.roll(r, -1, axis=1))
+    e = np.roll(d, -1, axis=1)
+    alternate = (d * e < 0) & (np.minimum(np.abs(d), np.abs(e)) > tol)
+    longest = run = np.zeros(len(r), int)
+    for column in np.concatenate([alternate, alternate], axis=1).T:
+        run = np.where(column, run + 1, 0)
+        longest = np.maximum(longest, run)
+    return longest.max()
+
+
+def local_change(sim, mode, i, dt=0.02, n=9):
+    """Mean change per frame around cell ``i`` over the next ``n`` short steps."""
+    origin = sim.centers[i] - 32.0
+    show = lambda: sim.renderer.render(mode, origin, 2.0, (128, 128), t=sim.time)
+    f, out = show(), []
+    for _ in range(n):
+        sim.step(dt)
+        g = show()
+        out.append(np.abs(g - f).mean())
+        f = g
+    return np.array(out)
+
+
+class TestLifeCycle:
+    """Divisions, deaths and ERK waves: soon, often enough, and without a single jump."""
+
+    def test_something_happens_in_the_first_minute(self):
+        for seed in range(3):
+            sim = create_sim(seed=seed)
+            stages = [c.stage for c in sim._cells]
+            assert {"mitosis", "dying"} <= set(stages) and stages.count("interphase") > 0.85 * len(stages)
+            n = sim.n_cells
+            run(sim, 60.0, 0.5)
+            events = [e[1] for e in sim.lineage]
+            assert events.count("division") >= 10 and events.count("death") >= 5
+            assert 0.9 * n < sim.n_cells < life.CAPACITY * n
+
+    def test_turnover_zero_keeps_every_cell(self):
+        sim = make(n_cells=45)
+        ids = list(sim.cell_ids)
+        run(sim, 60.0, 0.5)
+        assert list(sim.cell_ids) == ids and not sim.lineage
+        assert sim.signals[:, cl.SIG_KTR].max() < 0.25
+
+    def test_ids_and_lineage(self):
+        sim = make(n_cells=45, turnover=3.0)
+        known = set(int(i) for i in sim.cell_ids)
+        first = {i: sim._cells[k] for k, i in enumerate(sim.cell_ids)}
+        run(sim, 40.0, 0.5)
+        for _, what, *who in sim.lineage:
+            known.remove(who[0])
+            if what == "division":
+                assert not known & set(who[1:])
+                known |= set(who[1:])
+            assert who[0] not in first or not first[who[0]].alive
+        assert known == set(int(i) for i in sim.cell_ids) and len(known) == sim.n_cells
+        for k, c in enumerate(sim._cells):
+            assert c.alive and c.index == k
+
+    @pytest.mark.parametrize("mode", [0, 1, 2, 4])
+    def test_a_division_is_seamless(self, mode):
+        """The picture flows on while a mother is replaced by her daughters."""
+        sim = make(seed=2, n_cells=30)
+        i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))
+        s = sim.population.state
+        s[i, cl.STAGE], s[i, cl.CLOCK], s[i, cl.SPINDLE] = life.MITOSIS, 0.0, s[i, cl.AXIS]
+        run(sim, life.T_SPLIT - 0.1, 0.1)
+        change = local_change(sim, mode, i)
+        assert [e[1] for e in sim.lineage] == ["division"]
+        assert change.max() < 3.0 * np.median(change) + 0.15
+
+    def test_round_cells_are_not_discs(self):
+        """A detached cell has an uneven, moving cortex, before and after it divides."""
+        sim = make(seed=2, n_cells=30)
+        p = sim.population
+        i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))
+        p.state[i, cl.STAGE], p.state[i, cl.CLOCK] = life.MITOSIS, 0.0
+        for t, rows in ((18.0, lambda: [i]), (31.0, lambda: np.flatnonzero(p.state[:, cl.AGE] < 5.0))):
+            run(sim, t - sim.time, 0.1)
+            for k in rows():
+                show = lambda: sim.renderer._geometry(np.array([k]), sim.time)["r"][0].copy()
+                r = show()
+                assert 0.015 < r.std() / r.mean() < 0.20
+                sim.step(0.5)
+                assert 0.05 < np.abs(show() - r).mean() < 1.5
+                break
+
+    def test_sisters_peel_apart(self):
+        """They are unequal, move off each other and do not stay glued along a line."""
+        apart, sizes = [], []
+        for seed in range(4):
+            sim = make(seed=seed, n_cells=12)
+            p = sim.population
+            i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))
+            p.state[i, cl.STAGE], p.state[i, cl.CLOCK], p.state[i, cl.SPINDLE] = life.MITOSIS, 0.0, p.state[i, cl.AXIS]
+            run(sim, life.T_SPLIT + 0.05, 0.1)
+            a, b = (p.row_of[k] for k in sim.lineage[-1][3:])
+            start = np.hypot(*(p.centers[a] - p.centers[b]))
+            sizes.append((p.radii[a] ** 2).sum() / (p.radii[b] ** 2).sum())
+            run(sim, 12.0, 0.1)
+            apart.append(np.hypot(*(p.centers[a] - p.centers[b])) - start)
+        assert min(apart) > 2.0 and np.median(apart) > 8.0
+        assert np.abs(np.log(sizes)).max() > 0.08
+
+    def test_a_corpse_is_out_of_sight_before_it_goes(self):
+        sim = make(seed=2, n_cells=30)
+        i = int(np.argmin(np.hypot(*(sim.centers - sim.wells[0]).T)))
+        s = sim.population.state
+        s[i, cl.STAGE] = life.DYING
+        run(sim, life.T_GONE - 0.1, 0.1)
+        for mode in (0, 1, 2, 4):
+            twin = make(seed=2, n_cells=30)
+            twin.population.state[i, cl.STAGE] = life.DYING
+            run(twin, life.T_GONE - 0.1, 0.1)
+            change = local_change(twin, mode, i)
+            assert [e[1] for e in twin.lineage] == ["death"]
+            assert change.max() < 3.0 * np.median(change) + 0.1
+
+    def test_death_sets_off_a_wave(self):
+        """Neighbours fire first, their neighbours later, and every reporter moves smoothly."""
+        sim = make(seed=2, n_cells=60)
+        p = sim.population
+        i = int(np.argmin(np.hypot(*(sim.centers - sim.centers.mean(axis=0)).T)))
+        p.state[i, cl.STAGE] = life.DYING
+        p._alarm(i, life.WAVE_ONSET)
+        far = np.hypot(*(sim.centers - sim.centers[i]).T)
+        ktr = []
+        for _ in range(300):
+            sim.step(0.1)
+            ktr.append(p.signals[:, cl.SIG_KTR].copy())
+        ktr = np.array(ktr)
+        assert np.abs(np.diff(ktr, axis=0)).max() < 0.08
+        peak, when = ktr.max(axis=0), ktr.argmax(axis=0) * 0.1
+        near, ring = (far > 0) & (far < 45), (far > 70) & (far < 140)
+        assert np.median(peak[near]) > 0.55
+        fired = ring & (peak > 0.5)
+        assert fired.sum() >= 3 and np.median(when[fired]) > np.median(when[near]) + 1.0
+        assert ktr[-1].mean() < 0.6 * ktr.mean(axis=1).max()      # and it is over after a while
+
+    def test_step_size_does_not_matter(self):
+        """Ten short steps are one long step; the clocks of life run at the same pace at any rate."""
+        a, b = make(turnover=2.0), make(turnover=2.0)
+        run(a, 15.0, 1.0), run(b, 15.0, 0.1)
+        assert [e[1:] for e in a.lineage] == [e[1:] for e in b.lineage] and a.lineage
+        assert np.allclose(a.centers, b.centers, atol=1e-6)
+        events = {}
+        for dt in (0.05, 0.1):
+            events[dt] = 0
+            for seed in range(4):
+                sim = create_sim(n_cells=60, n_wells=1, seed=seed)
+                run(sim, 40.0, dt)
+                events[dt] += len(sim.lineage)
+        assert abs(events[0.05] - events[0.1]) < 3.0 * np.sqrt(events[0.05] + events[0.1])
+
+    def test_crowds_press_but_do_not_overlap(self):
+        sim = create_sim(n_cells=110, well_size=600.0, n_wells=1, corner_radius=150.0, seed=4)
+        run(sim, 30.0, 0.1)
+        n = raster(sim)
+        assert (n > 1).sum() < 0.03 * (n > 0).sum()
+
+    @pytest.mark.parametrize("dt", [0.1, 0.5])
+    def test_outlines_do_not_break_up_into_teeth(self, dt):
+        """Neither contact nor the time step may make neighbouring vertices alternate (a comb around the cell)."""
+        worst = 0
+        for seed in (0, 1):
+            sim = create_sim(n_cells=45, well_size=1024.0, n_wells=1, seed=seed)
+            for _ in range(20):
+                worst = max(worst, teeth(np.asarray(sim.radii)))
+                run(sim, 2.0, dt)
+        assert worst < 7
+
+    def test_ruffles_do_not_flicker(self):
+        """The membrane channel changes little between moments 0.02 s apart, everywhere in the field."""
+        sim = make(n_cells=45, seed=0, warm=1.0, turnover=1.0)
+        sim.current_objective = "20x"
+        change, before = [], None
+        for _ in range(60):
+            run(sim, 0.02, 0.02)
+            now = sim.renderer.render(2, sim.view_origin, sim.scale, (512, 512), t=sim.time)
+            now = cv2.GaussianBlur(now, (0, 0), 1.0)
+            if before is not None:
+                change.append(np.abs(now - before).max())
+            before = now
+        assert np.median(change) < 14 and max(change) < 45
+
+    def test_nuclei_can_be_segmented(self):
+        """Thresholding and splitting the H2B channel finds nearly every cell and little else."""
+        found = cells = false = 0
+        for seed in range(3):
+            sim = make(n_cells=45, seed=seed, warm=2.0, turnover=1.0)
+            xy = (sim.population.nuc - sim.view_origin) * sim.scale
+            seen = np.array([c.stage == "interphase" for c in sim._cells]) & np.all((xy > 12) & (xy < 500), axis=1)
+            hits = np.asarray(detect_nuclei(snap(sim, 1))) * sim.scale
+            d = np.hypot(*(hits[:, None] - xy[None]).transpose(2, 0, 1))
+            cells += seen.sum()
+            found += (d.min(axis=0)[seen] < 6).sum()
+            false += (d.min(axis=1) > 14).sum()
+        assert cells > 60 and found > 0.92 * cells and false < 0.06 * cells
