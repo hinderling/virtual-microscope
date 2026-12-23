@@ -31,9 +31,14 @@ N_SHAPE = 16
 def _sample(tile, x, y):
     """Periodic bilinear lookup."""
     n = tile.shape[0]
-    x0, y0 = np.floor(x), np.floor(y)
-    fx, fy = x - x0, y - y0
-    i, j = int(x0) % n, int(y0) % n
+    x -= n * np.floor(x / n)
+    y -= n * np.floor(y / n)
+    i, j = int(x), int(y)
+    fx, fy = x - i, y - j
+    if i >= n:                  # (rounding)
+        i = 0
+    if j >= n:
+        j = 0
     i1, j1 = i + 1, j + 1
     if i1 == n:
         i1 = 0
@@ -41,6 +46,33 @@ def _sample(tile, x, y):
         j1 = 0
     return ((tile[j, i] * (1 - fx) + tile[j, i1] * fx) * (1 - fy)
             + (tile[j1, i] * (1 - fx) + tile[j1, i1] * fx) * fy)
+
+
+@njit(cache=True, nogil=True)
+def _fade(x):
+    """exp(-x) for x >= 0, to about 0.01 and several times faster."""
+    x = 1.0 - x * 0.03125
+    if x <= 0.0:
+        return 0.0
+    x *= x
+    x *= x
+    x *= x
+    x *= x
+    return x * x
+
+
+@njit(cache=True, nogil=True)
+def upsample(r, k, out):
+    """Periodic Catmull-Rom interpolation of the rows of ``r`` to ``k`` times as many samples."""
+    n = r.shape[1]
+    for i in range(r.shape[0]):
+        for v in range(n):
+            p0, p1 = r[i, v - 1 if v > 0 else n - 1], r[i, v]
+            p2, p3 = r[i, v + 1 if v + 1 < n else 0], r[i, (v + 2) % n]
+            a, b, c = p2 - p0, 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3, 3.0 * p1 - p0 - 3.0 * p2 + p3
+            for m in range(k):
+                u = m / k
+                out[i, v * k + m] = p1 + 0.5 * u * (a + u * (b + u * c))
 
 
 @njit(cache=True, nogil=True)
@@ -62,7 +94,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
     w = out.shape[1]
     per_a = N_OUT / _TWO_PI
     um = 1.0 / scale
-    n_tile = web.shape[0]
+    n_fine = fine.shape[0]
     for i in range(cen.shape[0]):
         amount = shape[i, S_AMOUNT]
         if amount < 1e-3:
@@ -86,10 +118,14 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
             # a cell that rounds up or respreads is a ball in the middle of a thin margin (a fried egg)
             deep = max(dist[i].max(), 1.0)        # the dome peaks where the edge is furthest away
             core = min(deep, shape[i, S_ROUND_R])
+        texx = tex[i, 0] - 96.0 * np.floor(tex[i, 0] / 96.0)      # (the tiles repeat every 96 um)
+        texy = tex[i, 1] - 96.0 * np.floor(tex[i, 1] / 96.0)
+        o1, o2 = int(0.37 * n_fine), int(0.61 * n_fine)
         for y in range(y0, y1):
             wy = y * um + origin[1]
             dy = wy - cen[i, 1]
-            for x in range(x0, x1):
+            half = np.sqrt(max(rmax * rmax - dy * dy, 0.0))
+            for x in range(max(x0, int((cen[i, 0] - half - origin[0]) * scale)), min(x1, int((cen[i, 0] + half - origin[0]) * scale) + 2)):
                 wx = x * um + origin[0]
                 dx = wx - cen[i, 0]
                 rho2 = dx * dx + dy * dy
@@ -135,26 +171,52 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
 
                 # texture, attached to the nucleus but renewed and warped all the time
                 ndx, ndy = wx - nuc[i, 0], wy - nuc[i, 1]
-                tx = (ndx + tex[i, 0]) * tex_scale
-                ty = (ndy + tex[i, 1]) * tex_scale
-                g1 = _sample(fine, tx, ty)
-                g2 = _sample(coarse, tx, ty)
-                g3 = _sample(coarse, ty + 0.37 * n_tile, tx + 0.61 * n_tile)
+                tx = (ndx + texx) * tex_scale
+                ty = (ndy + texy) * tex_scale
+                while tx < 0.0:
+                    tx += n_fine
+                while tx >= n_fine:
+                    tx -= n_fine
+                while ty < 0.0:
+                    ty += n_fine
+                while ty >= n_fine:
+                    ty -= n_fine
+                i0, j0 = int(tx), int(ty)
+                fx, fy = tx - i0, ty - j0
+                i1, j1 = i0 + 1, j0 + 1
+                w00, w01, w10, w11 = (1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy
+                if i1 == n_fine:
+                    i1 = 0
+                if j1 == n_fine:
+                    j1 = 0
+                g1 = fine[j0, i0] * w00 + fine[j0, i1] * w01 + fine[j1, i0] * w10 + fine[j1, i1] * w11
+                g2 = coarse[j0, i0] * w00 + coarse[j0, i1] * w01 + coarse[j1, i0] * w10 + coarse[j1, i1] * w11
+                # the same tile once more, transposed and shifted
+                i0, i1, j0, j1 = i0 + o2, i1 + o2, j0 + o1, j1 + o1
+                if i0 >= n_fine:
+                    i0 -= n_fine
+                if i1 >= n_fine:
+                    i1 -= n_fine
+                if j0 >= n_fine:
+                    j0 -= n_fine
+                if j1 >= n_fine:
+                    j1 -= n_fine
+                g3 = coarse[i0, j0] * w00 + coarse[i1, j0] * w01 + coarse[i0, j1] * w10 + coarse[i1, j1] * w11
 
                 # height: a thin margin, a soft flank, a body that is highest over the nucleus
                 u = (ndx * ca + ndy * sa) / (lm * elong)
                 v = (-ndx * sa + ndy * ca) / (lm / elong)
                 m2 = u * u + v * v
                 wf = (1.7 + 5.2 * sh) * (1.0 + 0.16 * g3)
-                rise = 1.0 - np.exp(-(d / wf) ** 2)
-                h = (LAMELLA_H * (1.0 - np.exp(-d / 0.45)) * (1.0 + 0.18 * g2)
-                     + (SLAB_H * (1.0 - 0.45 * sh) + hm * np.exp(-m2 * (0.75 + 0.25 * m2))) * rise)
+                rise = 1.0 - _fade((d / wf) ** 2)
+                h = (LAMELLA_H * (1.0 - _fade(d / 0.45)) * (1.0 + 0.18 * g2)
+                     + (SLAB_H * (1.0 - 0.45 * sh) + hm * _fade(m2 * (0.75 + 0.25 * m2))) * rise)
                 dome = blurred = dd = 0.0
                 if flat > 0.0:
                     dd = min(max(d - (deep - core), 0.0), core)
-                    blurred = 1.0 - np.exp(-(dd / 1.5) ** 2)     # the widest part of a ball is above the focal plane
+                    blurred = 1.0 - _fade((dd / 1.5) ** 2)     # the widest part of a ball is above the focal plane
                     dome = np.sqrt(dd * (2.0 * core - dd)) / core
-                    margin = 1.0 - np.exp(-d / shape[i, S_SOFT])
+                    margin = 1.0 - _fade(d / shape[i, S_SOFT])
                     ball = 1.7 * dome * core + 4.0 * min(margin, 0.22 + blurred)
                     h = h * spread + ball * flat
 
@@ -175,7 +237,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     nd = nuc_r[i, kn] * (1.0 - fn) + nuc_r[i, kn + 1 if kn + 1 < N_OUT else 0] * fn - rn
                     inside = min(1.0, max(0.0, nd * scale + 0.5)) * envelope
                     if inside > 0.0:
-                        rim = np.exp(-(nd / 0.45) ** 2)
+                        rim = _fade((nd / 0.45) ** 2)
                         px = (ndx * cn + ndy * sn) / nmean
                         py = (-ndx * sn + ndy * cn) / nmean
                         wob = 0.13 * g2 + 0.05 * g1
@@ -193,7 +255,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                 # organelles crowd around the nucleus and stay out of the margin
                 org = 0.0
                 if webby > 0.0:
-                    near = np.exp(-max(out_n, 0.0) / (0.75 * lm)) * (0.25 + 0.75 * rise) * rise
+                    near = _fade(max(out_n, 0.0) / (0.75 * lm)) * (0.25 + 0.75 * rise) * rise
                     near *= (1.0 - 0.85 * inside) * webby
                     if near > 0.02:
                         ox, oy = ndx + 0.55 * g2, ndy + 0.55 * g3
@@ -208,7 +270,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     # one tile period around the cell, so the pattern closes on itself
                     a = _sample(ridges, (t / N_OUT) * ridges.shape[0] + tex[i, 0] * tex_scale,
                                 (d + 0.8 * g2 + 0.5 * g3 - 0.75 * time + tex[i, 1]) * tex_scale)
-                    ruf = (act * spread * np.exp(-((d - 1.8) / 3.2) ** 2) * max(0.0, a - 0.35) * (1.0 - np.exp(-d * 1.5))
+                    ruf = (act * spread * _fade(((d - 1.8) / 3.2) ** 2) * max(0.0, a - 0.35) * (1.0 - _fade(d * 1.5))
                            * _ease(0.55 + 0.5 * g3))
 
                 if mode == 0:
@@ -217,7 +279,7 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     phi = body + (0.013 * g1 + 0.018 * g2) * min(1.0, 0.4 + 0.3 * h)
                     if flat > 0.0:               # the crowded interior of a round cell, seen through its bulge
                         phi += flat * (0.075 * g1 + 0.06 * g3 + 0.05 * _sample(chroma, ty, tx)) * rise
-                    phi += WEB_RAD * org + RUFFLE_RAD * ruf + 0.05 * act * np.exp(-(d / 0.7) ** 2)
+                    phi += WEB_RAD * org + RUFFLE_RAD * ruf + 0.05 * act * _fade((d / 0.7) ** 2)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)
                         phi += inside * spread * (NUCLEUS_RAD + 0.045 * ch + NUCLEOLUS_RAD * nl + ENVELOPE_RAD * rim)
@@ -227,16 +289,16 @@ def draw_cells(y_lo, y_hi, mode, out, aux, base, scale, origin, cen, outline, sh
                     fold = 0.27 * (1.0 + 0.085 * g1 + 0.055 * g2 + 0.16 * org) * (1.0 + 0.16 * min(h, 8.0))
                     jn = joined[i, k] * (1.0 - f) + joined[i, k1] * f
                     # seen from above, the walls between cells and steep flanks hold more membrane per pixel
-                    side = (1.0 - sh) * np.exp(-(d / 0.75) ** 2) * (0.13 + 0.16 * g2 + 0.45 * flat + 0.42 * jn)
-                    tip = act * np.exp(-((d - 0.3) / 0.6) ** 2) * (0.22 + 0.18 * g2)
+                    side = (1.0 - sh) * _fade((d / 0.75) ** 2) * (0.13 + 0.16 * g2 + 0.45 * flat + 0.42 * jn)
+                    tip = act * _fade(((d - 0.3) / 0.6) ** 2) * (0.22 + 0.18 * g2)
                     val = fold + max(0.0, side) + max(0.0, tip) + 0.80 * ruf * (1.0 + 0.35 * g1)
                     if flat > 0.0:               # a sphere seen from above: its wall is a soft bright ring
-                        val += flat * ((0.42 + 0.10 * g2) * np.exp(-((dd - 0.9) / 0.95) ** 2) * min(1.0, dd) - 0.10 * dome + 0.05 * g3)
+                        val += flat * ((0.42 + 0.10 * g2) * _fade(((dd - 0.9) / 0.95) ** 2) * min(1.0, dd) - 0.10 * dome + 0.05 * g3)
                     val *= 1.0 - 0.20 * inside * spread
                     out[y, x] += cover * level[i, 0] * val * (1.0 - flat * (1.0 - 0.75 * blurred - 0.25 * min(1.0, d / 0.8)))
                 else:
                     # widefield: signal ~ concentration x thickness, saturating with depth of field
-                    hc = 6.5 * (1.0 - np.exp(-h / 6.5)) * spread + (7.4 * (0.3 + 0.7 * dome) * blurred + 0.8 * min(1.0, d)) * flat
+                    hc = 6.5 * (1.0 - _fade(h / 6.5)) * spread + (7.4 * (0.3 + 0.7 * dome) * blurred + 0.8 * min(1.0, d)) * flat
                     cyt = level[i, 0] * hc * (1.0 + (1.0 - 0.55 * flat) * (0.07 * g1 + 0.08 * g2) - 0.15 * org)
                     if inside > 0.0:
                         ch = _sample(chroma, tx, ty)
@@ -307,6 +369,36 @@ def draw_nuclei(y_lo, y_hi, out, scale, origin, pos, outline, nucleoli, angle, l
                     soft = max(o[8], 0.5 * um / (o[3] * mean))
                     nl = max(nl, o[5] * _ease((1.0 - e) / (2.0 * soft) + 0.5))
                 out[y, x] += cover * level[i] * val * (1.0 - 0.70 * nl)
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def saturate(phi, body, limit):
+    """Optical path with a saturating smooth part ``body``, and where that part is thick."""
+    out, steep = np.empty_like(phi), np.empty_like(phi)
+    for y in range(phi.shape[0]):
+        for x in range(phi.shape[1]):
+            b = body[y, x]
+            out[y, x] = phi[y, x] - 0.91 * b + limit * np.tanh(b / limit) if b > 0.0 else phi[y, x]
+            steep[y, x] = min(max(b - 0.45, 0.0), 0.9)
+    return out, steep
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def compose_phase(rel, inner, body, glow, lenses, scat, halo, shade, gain):
+    """Halo, focused light, scatter and stray light on top of the interference image ``rel``."""
+    out = np.empty_like(rel)
+    for y in range(rel.shape[0]):
+        for x in range(rel.shape[1]):
+            v, ln = rel[y, x], lenses[y, x]
+            v += (halo * _fade(body[y, x] / 0.16) + shade) * glow[y, x]
+            if ln > 0.0:
+                # round cells focus the light: brightest in the middle, falling off towards the edge
+                core = 0.72 * _ease((ln - 0.10) / 0.42)
+                v = v * (1.0 - core) + core * (0.55 + gain * ln * ln - 0.8 * min(max(inner[y, x], -0.4), 0.4)) + 0.75 * ln
+            if v > 1.0:
+                v = 1.0 + 0.95 * np.tanh((v - 1.0) / 1.15)
+            out[y, x] = 0.16 + 0.84 * v * _fade(0.05 * scat[y, x])
+    return out
 
 
 @njit(cache=True, nogil=True, fastmath=True)

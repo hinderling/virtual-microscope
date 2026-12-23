@@ -128,11 +128,9 @@ def _rounded_square(center_px, half_px: float, corner_px: float, n_arc: int = 24
 
 def _upsample(r: np.ndarray) -> np.ndarray:
     """Periodic Catmull-Rom interpolation of (n, N_VERT) samples to N_OUT directions."""
-    k = N_OUT // r.shape[1]
-    u = (np.arange(k) / k)[None, None, :]
-    p0, p1, p2, p3 = (np.roll(r, s, axis=1)[:, :, None] for s in (1, 0, -1, -2))
-    out = 0.5 * (2 * p1 + (p2 - p0) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u ** 2 + (3 * p1 - p0 - 3 * p2 + p3) * u ** 3)
-    return out.reshape(r.shape[0], -1)
+    out = np.empty((r.shape[0], N_OUT))
+    ra.upsample(r, N_OUT // r.shape[1], out)
+    return out
 
 
 _WOBBLE = ((13, 0.16), (19, 0.14), (29, 0.11), (41, 0.09), (57, 0.06))       # (harmonic, amplitude in um)
@@ -206,7 +204,8 @@ class CellRenderer:
     # ── geometry ─────────────────────────────────────────────────────────
 
     def _visible(self, origin, scale, shape) -> np.ndarray:
-        reach = self.pop.radii.max(axis=1) + 25.0
+        # the pieces of a corpse drift, and small things stick out of every cell
+        reach = self.pop.radii.max(axis=1) + np.where(self.pop.state[:, cl.STAGE] == DYING, 30.0, 7.0)
         c = self.pop.centers
         hi = np.asarray(origin) + np.array([shape[1], shape[0]]) / scale
         return np.flatnonzero(np.all((c + reach[:, None] > origin) & (c - reach[:, None] < hi), axis=1))
@@ -266,7 +265,10 @@ class CellRenderer:
         bar = form[:, life.F_LOBE] * (0.60 - 0.08 * segregated - 0.08 * (stage != MITOSIS))
         a, b = a + (bar - a) * plate, b + (1.75 - 0.35 * np.maximum(segregated, stage != MITOSIS) - b) * plate
         ang = st[:, cl.NUC_ANG].copy()
-        nr = _oval(a[:, None], b[:, None], _ANG[None, :] - ang[:, None], 2.0 + 1.2 * plate[:, None])
+        rel = _ANG[None, :] - ang[:, None]
+        nr = (a * b)[:, None] / np.sqrt((b * b)[:, None] + (a * a - b * b)[:, None] * np.square(np.sin(rel)))
+        bars = np.flatnonzero(plate > 0.0)
+        nr[bars] = _oval(a[bars, None], b[bars, None], rel[bars], 2.0 + 1.2 * plate[bars, None])
         shape_h = stack("nuc_h").reshape(-1, 5, 2) * (1.0 + 1.1 * cond)[:, None, None] * (1.0 - 0.8 * collapse)[:, None, None]
         shape_h *= np.where(stage == MITOSIS, 1.0 - ease(clock, 14.0, 20.0), ease(age, 0.0, 8.0))[:, None, None]
         ca, sa = [], []
@@ -329,7 +331,7 @@ class CellRenderer:
 
     def _edge_distance(self, g: dict, scale: float) -> dict:
         """Distance to the edge (um) on a coarse grid around each cell."""
-        s, pad = min(self.DIST_SCALE, max(0.8, 1.6 * scale)), 2.0
+        s, pad = min(self.DIST_SCALE, max(0.8, 1.1 * scale)), 2.0
         if g.get("dist_scale") == s:
             return g
         cen, r = g["cen"], g["r"]
@@ -338,13 +340,13 @@ class CellRenderer:
         size = np.column_stack([y.max(1), x.max(1)]) + pad - org[:, ::-1]
         dims = np.ceil(size * s).astype(np.int64) + 1
         dist = np.zeros((len(r), *(dims.max(axis=0) if len(r) else (1, 1))), np.float32)
+        polys = np.rint(16.0 * s * np.stack([x[:, ::4] - org[:, :1], y[:, ::4] - org[:, 1:]], -1)).astype(np.int32)
         for i in range(len(r)):
             h, w = dims[i]
             m = np.zeros((h, w), np.uint8)
-            poly = np.stack([(x[i, ::3] - org[i, 0]) * s, (y[i, ::3] - org[i, 1]) * s], 1)
-            cv2.fillPoly(m, [np.rint(poly * 16).astype(np.int32)], 1, shift=4)
+            cv2.fillPoly(m, [polys[i]], 1, shift=4)
             d = cv2.distanceTransform(m, cv2.DIST_L2, 5)
-            dist[i, :h, :w] = cv2.GaussianBlur(np.maximum(d - 0.5, 0.0), (0, 0), 1.3) / s
+            dist[i, :h, :w] = cv2.GaussianBlur(np.maximum(d - 0.5, 0.0), (5, 5), 1.3) / s
         g.update(dist=dist, dist_org=org + cen, dist_shape=dims, dist_scale=s)
         return g
 
@@ -386,13 +388,17 @@ class CellRenderer:
         self._splats(img, origin, scale, xy, radius, np.broadcast_to(np.asarray(density)[..., None], xy.shape[:-1]),
                      np.broadcast_to(np.asarray(depth)[..., None], xy.shape[:-1]))
 
-    def _threads(self, vis, origin, scale, shape, weight=None) -> np.ndarray:
-        """Retraction fibres, from old adhesions to the edge that left them, and the bridges between sisters."""
+    def _threads(self, origin, scale, shape, weight) -> np.ndarray:
+        """Retraction fibres, from old adhesions to the edge that left them, and the bridges between sisters.
+
+        ``weight``: brightness of the threads of every cell of the population.
+        """
         p = self.pop
         img = np.zeros(shape, np.float32)
-        weight = dict(zip(vis.tolist(), np.ones(len(vis)) if weight is None else weight))
+        lo, hi = np.asarray(origin) - 50.0, np.asarray(origin) + np.array([shape[1], shape[0]]) / scale + 50.0
+        near = lambda xy: np.all((xy > lo) & (xy < hi), axis=-1)
         lines = []                              # start, end, sag, strength, weight along the thread
-        on = np.flatnonzero(np.isin(p.fibre_cell, vis))
+        on = np.flatnonzero(near(p.fibre_xy))
         if len(on):
             strength, length = p.fibre_strength()[on], p.fibre_length()[on]
             for (ax, ay), c, s, ln in zip(p.fibre_xy[on], p.fibre_cell[on], strength, length):
@@ -402,7 +408,7 @@ class CellRenderer:
                     lines.append(((ax, ay), d, 0.05 * np.sin(ax * 1.7 + ay), s * weight[int(c)] * min(1.0, ln / 2.0), 1.0))
         for a, b, age in p.bridges:
             i, j = p.row_of[int(a)], p.row_of[int(b)]
-            if i not in weight and j not in weight:
+            if not near(p.centers[i]):
                 continue
             d = p.centers[j] - p.centers[i]
             gap = max(float(np.hypot(*d)), 1e-6)
@@ -412,8 +418,8 @@ class CellRenderer:
             s = float((1.0 - ease(age, 0.55 * life.BRIDGE_LIFE, life.BRIDGE_LIFE)) * (1.0 - ease(ln, 14.0, 30.0)))
             if ln > 0.0 and s > 0.01:
                 start = p.centers[i] + d * (e[0] - 0.8)
-                lines.append((start, d * (ln + 1.6), 0.04 * np.sin(a), 1.7 * s * weight.get(i, weight.get(j)), 0.0))
-        for i in vis[p.form[vis, life.F_CLEAVE] > 0.0]:          # the same bridge before the sisters part
+                lines.append((start, d * (ln + 1.6), 0.04 * np.sin(a), 1.7 * s * weight[i], 0.0))
+        for i in np.flatnonzero((p.form[:, life.F_CLEAVE] > 0.0) & near(p.centers)):          # the same bridge before the sisters part
             s = float(ease(life.furrow(p.state[i, cl.STAGE], p.state[i, cl.CLOCK]), 0.75, 1.0))
             if s > 0.01:
                 d = np.array([np.cos(p.state[i, cl.SPINDLE]), np.sin(p.state[i, cl.SPINDLE])])
@@ -584,7 +590,7 @@ class CellRenderer:
                 self._splats(phi, origin, scale, pos, tab[..., 2], tab[..., 3] * on, tab[..., 4])
                 self._splats(scat, origin, scale, pos, tab[..., 2], np.abs(tab[..., 3]) * on * 0.6, tab[..., 4])
             self._chromatin(phi, g, origin, scale, shape, np.full(len(vis), 0.5 * CHROMOSOME_RAD), t, only_condensed=True)
-            threads = self._threads(vis, origin, scale, shape)
+            threads = self._threads(origin, scale, shape, np.ones(self.pop.n))
             if scale >= 0.8:
                 threads += self._filopodia(g, t, origin, scale, shape, np.full(len(vis), 0.4))
             phi += FIBRE_RAD * threads
@@ -629,20 +635,11 @@ class CellRenderer:
         cannot tell wide, thick objects from background (shade-off), so that part saturates,
         while small structures keep their contrast; the light it loses is the halo.
         """
-        phi = phi - body + BODY_RAD * np.tanh(body / BODY_RAD) + 0.09 * body
+        phi, steep = ra.saturate(phi, body, BODY_RAD)
         rel = self._zernike(phi, scale)
-        steep = np.minimum(np.maximum(body - 0.45, 0.0), 0.9)
         glow = 0.65 * blur(steep, 1.6 * scale + 0.5) + 0.75 * blur(steep, 5.0 * scale + 0.5)
-        rel = rel + self.HALO * glow * np.exp(-body / 0.16) + self.SHADE * glow
-        # round cells focus the light: brightest in the middle, falling off towards the edge
-        core = np.clip((lenses - 0.10) / 0.42, 0.0, 1.0)
-        core = 0.72 * core * core * (3.0 - 2.0 * core)
-        if core.any():
-            inner = np.clip(phi - blur(phi, 2.5 * scale), -0.4, 0.4)       # organelles, blurred by the round body
-            rel = rel * (1.0 - core) + core * (0.55 + self.LENS_GAIN * lenses * lenses - 0.8 * inner)
-        rel = rel + 0.75 * lenses
-        rel = np.where(rel > 1.0, 1.0 + 0.95 * np.tanh((rel - 1.0) / 1.15), rel) * np.exp(-0.05 * scat)
-        return 0.16 + 0.84 * rel              # stray light
+        inner = phi - blur(phi, 2.5 * scale) if lenses.any() else phi          # organelles, blurred by the round body
+        return ra.compose_phase(rel, inner, body, glow, lenses, scat, self.HALO, self.SHADE, self.LENS_GAIN)
 
     def _zernike(self, phi: np.ndarray, scale: float) -> np.ndarray:
         """Relative intensity (1 = empty field) behind a positive phase-contrast objective."""
@@ -698,7 +695,7 @@ class CellRenderer:
                 tab, _, _, pos = self._organelles(g, "endo", t)
                 self._splats(img, origin, scale, pos, tab[..., 2], 0.9 * lv * tab[..., 3], tab[..., 4])
                 img += self._filopodia(g, t, origin, scale, shape, 0.45 * level[:, 0])
-            img += self._threads(vis, origin, scale, shape, 0.40 * tr[:, cl.EXPR_FGFR] * self.MEMBRANE)
+            img += self._threads(origin, scale, shape, 0.40 * self.MEMBRANE * self.pop.traits[:, cl.EXPR_FGFR])
             self._draw_remains(img, g, t, origin, scale, 0.30 * level[:, 0])
             return img
         a = self.pop.signals[vis, cl.SIG_KTR]

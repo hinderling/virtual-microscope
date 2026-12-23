@@ -270,28 +270,31 @@ class TestCrawling:
         assert np.allclose(coarse / fine, 1.0, atol=0.15)
 
     def test_tail_stretches_and_springs_back(self):
-        """Behind a moving cell the rear is held, drawn out, and then let go within seconds."""
-        sim = make(warm=1.0)
+        """Behind a moving cell the rear is held, drawn out, and then let go within seconds.
+
+        In an island a neighbour closes up behind the cell, so this looks at a sparse culture.
+        """
         half = np.zeros((512, 512), np.uint8)
         half[:, 256:] = 255
-        p = sim.population
-        rear = []
-        for k in range(500):
-            if k % 20 == 0:
-                sim.stimulate(half)
-            sim.step(DT)
-            rear.append(p.radii[:, 36:61].max(axis=1))        # -x side, away from the light
-        rear = np.array(rear)
-        free = p.cil[:, 36:61].max(axis=1) < 0.1                  # nobody follows close behind
-        moved = [i for i, c in enumerate(sim._cells) if c.is_stimulated and free[i]]
-        assert len(moved) >= 6
-        rear = rear[:, moved] / p.traits[moved, 0]
-        peak = rear.argmax(axis=0)
-        released = 0
-        for j, k in enumerate(peak):
-            later = rear[k:k + 120, j]
-            released += rear[k, j] > 1.25 and later.min() < 0.8 * rear[k, j]
-        assert released >= len(moved) // 3
+        moved = released = 0
+        for seed in (5, 1, 2, 3):
+            sim = make(n_cells=8, seed=seed, warm=1.0)
+            p = sim.population
+            rear = []
+            for k in range(500):
+                if k % 20 == 0:
+                    sim.stimulate(half)
+                sim.step(DT)
+                rear.append(p.radii[:, 36:61].max(axis=1))        # -x side, away from the light
+            free = p.cil[:, 36:61].max(axis=1) < 0.1
+            alone = [i for i, c in enumerate(sim._cells) if c.is_stimulated and free[i]]
+            rear = np.array(rear)[:, alone] / p.traits[alone, 0]
+            moved += len(alone)
+            for j, k in enumerate(rear.argmax(axis=0)):
+                later = rear[k:k + 120, j]
+                released += rear[k, j] > 1.25 and later.min() < 0.8 * rear[k, j]
+        assert moved >= 15
+        assert released >= moved // 3
 
     def test_tail_lets_go_under_one_sided_light(self):
         """Behind a moving cell the rear is held, drawn out, and then let go within seconds."""
