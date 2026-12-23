@@ -25,7 +25,7 @@ from virtual_microscope.base import SimBase
 from virtual_microscope.backends.spheroid import optics
 from virtual_microscope.backends.spheroid.optics import SectionRenderer, blur
 from virtual_microscope.backends.spheroid.tissue import (
-    LYSIS, T_RESPREAD, T_ROUND, T_SEP, Tissue, smooth,
+    LYSIS, T_RESPREAD, T_ROUND, T_SEP, Tissue, rotate, smooth,
 )
 from virtual_microscope.pipeline.image_utils import hot_pixels
 from virtual_microscope.pipeline.optical_pipeline import OpticalPipeline
@@ -317,7 +317,7 @@ class SpheroidSim(SimBase):
         ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
         rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
         rz = np.array([[cr, -sr, 0], [sr, cr, 0], [0, 0, 1.0]])
-        return rz @ rx @ ry
+        return np.einsum("ij,jk,kl->il", rz, rx, ry)
 
     def _apply_sample_rotation(self, img: np.ndarray) -> np.ndarray:
         return img                                    # done in 3D, see ``_rotation_matrix``
@@ -385,7 +385,7 @@ class SpheroidSim(SimBase):
         alpha = (1.0 - loose) * (1.0 - 0.85 * gone)
         self._spec = dict(
             R=R.astype(f32), t=f32(t.clock), n=t.n,
-            pos=(t.pos @ R.T).astype(f32), M=M.astype(f32), rad=rad.astype(f32), reach=reach.astype(f32),
+            pos=rotate(t.pos, R).astype(f32), M=M.astype(f32), rad=rad.astype(f32), reach=reach.astype(f32),
             # How far the outline can reach, bent contacts and blebs included; packed cells need less
             zone=(rad + reach + 1.6 + 2.0 * smooth(3.0 * np.maximum(t.expo, rnd)) + 1.6 * bleb).astype(f32),
             bleb=bleb.astype(f32), sis=t.sis.astype(np.int32),
@@ -398,9 +398,9 @@ class SpheroidSim(SimBase):
             dens=(1.0 + 0.07 * t.tone + 0.22 * mitotic - np.where(dead, 0.12 * smooth(td / 20.0), 0.0)).astype(f32),
             grain=(1.0 + 0.25 * t.tone.clip(-1.5, 1.5) + np.where(dead, 2.0 * smooth(td / 15.0), 0.0)).astype(f32),
             toff=(t.toff + t.tvel * t.clock).astype(f32),
-            noff=((t.noff * rad[:, None]) @ R.T).astype(f32),
+            noff=rotate(t.noff * rad[:, None], R).astype(f32),
             nrad=(t.nrad * rad).astype(f32), nucv=(nucv * leak).astype(f32), plate=plate.astype(f32),
-            axis=(t.axis @ R.T).astype(f32),
+            axis=rotate(t.axis, R).astype(f32),
             sep=np.where(young, 2.1 * smooth(t.ts / (0.45 * T_SEP)), 0.0).astype(f32),
             pi=pi.astype(f32), spread=spread.astype(f32),
             pin=(pyknotic * (1.0 + 0.25 * gone)).astype(f32),
@@ -414,7 +414,7 @@ class SpheroidSim(SimBase):
         b = t.bits
         age = t.time - b[:, 4]
         self._spec["bits"] = dict(
-            pos=(b[:, :3] @ R.T).astype(f32), r=b[:, 3].astype(f32),
+            pos=rotate(b[:, :3], R).astype(f32), r=b[:, 3].astype(f32),
             vis=(smooth(age / 8.0) * (1.0 - smooth((age - b[:, 5] + 60.0) / 60.0))).astype(f32),
             cal=b[:, 6].astype(f32), pi=b[:, 7].astype(f32), dens=b[:, 8].astype(f32), seed=b[:, 9].astype(f32))
         att = t.det < 0.0
@@ -957,7 +957,7 @@ class SpheroidSim(SimBase):
     def _slice_counts(self, z: float) -> tuple[int, int]:
         t = self.tissue
         att = t.det < 0.0
-        zv = (t.pos @ self._rotation_matrix().T)[:, 2]
+        zv = rotate(t.pos, self._rotation_matrix())[:, 2]
         near = att & (np.abs(zv - z) <= self._dof / 2.0)
         return int(near.sum()), int((near & (t.dead < 0.0)).sum())
 

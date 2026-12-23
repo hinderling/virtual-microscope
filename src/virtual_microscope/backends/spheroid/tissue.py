@@ -65,6 +65,15 @@ SHAPE_TAU = 28.0                  # wobble of the cell outline (s)
 GRID = 5.0                        # voxel of the depth map (um)
 
 
+def rotate(v: np.ndarray, m: np.ndarray) -> np.ndarray:
+    """``v @ m.T`` for rows ``v``, without BLAS.
+
+    Apple's Accelerate reads past the end of small factors (seen for 9 x 3): harmless most of the
+    time, but it kills Python when the array happens to end at the edge of a memory region.
+    """
+    return np.einsum("ij,kj->ik", v, m)
+
+
 def smooth(x):
     """C2-continuous step from 0 to 1."""
     u = np.clip(x, 0.0, 1.0)
@@ -240,7 +249,7 @@ class Tissue:
         while len(pts) < m:
             p = rng.uniform(-1.2 * R, 1.2 * R, (4 * m, 3))
             u = np.linalg.norm(p, axis=1) + 1e-9
-            lump = (np.maximum((p / u[:, None]) @ d.T, 0.0) ** 3 * amp).sum(axis=1)
+            lump = (np.maximum(rotate(p / u[:, None], d), 0.0) ** 3 * amp).sum(axis=1)
             pts = np.vstack([pts, p[u < 0.965 * R * (1.0 + lump - 0.02)]])
         pos = pts[:m] * oval
         self.n = m
