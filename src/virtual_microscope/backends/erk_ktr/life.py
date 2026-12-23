@@ -27,7 +27,8 @@ DEATH_RATE = 1.0 / 2100.0           # /s
 CAPACITY = 1.30         # divisions cease at this multiple of the seeded cell number
 GROWTH_TAU = 70.0       # s: daughters grow back to full size
 BIRTH_SIZE = 0.63       # footprint of a round daughter relative to its round mother (half the volume)
-ROUND_AREA = 0.30       # footprint of a round cell relative to the spread one
+ROUND_AREA = 0.30       # footprint of a round cell relative to the spread one (for a cell of mean flatness)
+MEAN_SPREAD = 1.43      # mean of area0 / (pi base_r^2)
 
 # clock of a division (s)
 T_CONDENSE = (0.0, 7.0)
@@ -84,6 +85,11 @@ def segregation(stage, clock):
     return np.where(stage == MITOSIS, ease(clock, *T_SEGREGATE), 0.0)
 
 
+def flatness(base_r, area0):
+    """Spread area of a cell relative to that of a typical one of its size."""
+    return area0 / (MEAN_SPREAD * np.pi * np.square(base_r))
+
+
 def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     """Fill ``out`` (n, N_FORM) with the sizes that the mechanics and the renderer need."""
     size = np.sqrt(growth)
@@ -92,7 +98,8 @@ def body_form(base_r, area0, growth, stage, clock, age, spread, out):
     out[:, F_BASE] = base_r * size
     crumble = np.where(dying, ease(clock, *T_CRUMBLE), 0.0)
     out[:, F_AREA] = area = area0 * growth * (1.0 - 0.42 * shrink) * (1.0 - 0.45 * crumble)
-    round_r = np.sqrt(ROUND_AREA * area / np.pi)
+    # a very flat cell has not much more volume than the others, so it does not make a giant ball
+    round_r = np.sqrt(ROUND_AREA * area / np.pi) * flatness(base_r, area0) ** -0.25
     cond = condensation(stage, clock, age)
     out[:, F_NUC] = np.minimum(size, 1.0) * (1.0 - 0.28 * cond) * (1.0 - 0.45 * np.where(dying, ease(clock, *T_PYKNOSIS), 0.0))
     q = furrow(stage, clock)

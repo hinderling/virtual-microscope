@@ -57,10 +57,15 @@ class Culture:
             xy = np.column_stack([xy[:, 0] * np.cos(a) - xy[:, 1] * np.sin(a), xy[:, 0] * np.sin(a) + xy[:, 1] * np.cos(a)])
             add(c + xy, rng.gamma(2.2, 0.22, m) + 0.2, rng.uniform(0.15, 0.75, m), rng.uniform(2, 13) * rng.uniform(0.3, 1.0, m))
         if rng.random() < 0.05:                                     # lint
-            m, step = int(rng.integers(50, 170)), 0.55
-            a = rng.uniform(0, 2 * np.pi) + np.cumsum(rng.normal(0.0, 0.030, m) + rng.normal(0.0, 0.012))
+            m, step = int(rng.integers(90, 240)), 0.4
+            u = np.linspace(0.0, 1.0, m)
+            smooth = lambda k: np.interp(u, np.linspace(0, 1, k), rng.standard_normal(k))
+            # a limp thread with bends and kinks, twisted, and only partly in the focal plane
+            a = rng.uniform(0, 2 * np.pi) + 0.95 * smooth(5) + 0.32 * smooth(16) + 0.10 * smooth(50)
             xy = corner + rng.uniform(0, SQUARE, 2) + np.cumsum(np.column_stack([np.cos(a), np.sin(a)]), axis=0) * step
-            add(xy, rng.uniform(0.5, 1.1), 0.30, 3.0)
+            width = rng.uniform(0.35, 0.6) * (1.0 + 0.22 * smooth(int(m * step / 5.0) + 2))
+            sigma = np.hypot(np.maximum(width, 0.25), BLUR_PER_UM * np.abs(9.0 * smooth(4)))
+            add(xy, sigma, 0.17 * np.square(width / sigma) * (1.0 + 0.35 * smooth(30)) * np.minimum(1.0, 12.0 * np.minimum(u, 1.0 - u)), 2.0)
         settled = np.concatenate(blobs)
         settled = settled[self._in_well(settled[:, :2], 2.0)]
 

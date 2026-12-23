@@ -617,7 +617,7 @@ class CellRenderer:
             return
         amp = ease(flat[i], 0.0, 0.75) * g["shape"][i, ra.S_AMOUNT] * (1.0 - 0.35 * g["collapse"][i])
         split = np.where(g["stage"][i] == MITOSIS, 1.0, 0.0)
-        r = np.where(split > 0.0, g["form"][i, life.F_LOBE], np.minimum(g["r"][i].mean(axis=1), 1.05 * g["form"][i, life.F_ROUND]))
+        r = np.where(split > 0.0, g["form"][i, life.F_LOBE], np.minimum(1.08 * g["r"][i].mean(axis=1), g["form"][i, life.F_ROUND]))
         sep = g["form"][i, life.F_SEP] * split
         u = np.column_stack([np.cos(g["spindle"][i]), np.sin(g["spindle"][i])]) * sep[:, None]
         each = 0.5 + 0.5 * ease(sep / np.maximum(r, 1e-6), 0.1, 0.95)

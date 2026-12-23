@@ -46,7 +46,7 @@ from numba import njit
 
 from virtual_microscope.backends.erk_ktr import life
 from virtual_microscope.backends.erk_ktr.life import (
-    DYING, F_AREA, F_BASE, F_BODY, F_CLEAVE, F_LOBE, F_NECK, F_NUC, F_SEP, F_SOLID, INTERPHASE, MITOSIS, N_FORM, ROUND_AREA)
+    DYING, F_AREA, F_BASE, F_BODY, F_CLEAVE, F_LOBE, F_NECK, F_NUC, F_SEP, F_ROUND, F_SOLID, INTERPHASE, MITOSIS, N_FORM)
 from virtual_microscope.pipeline.threading_utils import parallel_ranges
 
 # ── outline ───────────────────────────────────────────────────────────
@@ -454,7 +454,8 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
         area *= 0.5 * _DTH
         gx *= _DTH / 3.0 / area          # centroid relative to the reference point
         gy *= _DTH / 3.0 / area
-        target = form[i, F_AREA] * (1.0 + 0.25 * drive) * (1.0 + AREA_SD * st[AREA_OU]) * (ROUND_AREA + (1.0 - ROUND_AREA) * spread)
+        target = form[i, F_AREA] * (1.0 + 0.25 * drive) * (1.0 + AREA_SD * st[AREA_OU])
+        target = target * spread + np.pi * form[i, F_ROUND] ** 2 * (1.0 - spread)
         excess = area / target - 1.0
         pull = AREA_K * (1.0 + 0.5 * drive) * excess
 
@@ -1026,14 +1027,18 @@ class Population:
             self.velocities[row] = 0.0
             self.modes[row] = rng.standard_normal((N_MODE, 2))
             t, s = self.traits[row], self.state[row]
-            size, inherited = t[AREA0] * s[GROWTH], t[EXPR_H2B:].copy()
+            ball, spread_area = np.pi * lobe * lobe, t[AREA0]
+            inherited = t[EXPR_H2B:].copy()
             fresh = np.zeros((1, N_TRAIT))
             self._draw_traits(rng, fresh, 0.5 * (t[BASE_R] + self.base_radius * rng.uniform(0.76, 1.24, 1)))
-            fresh[0, AREA0] = max(np.sqrt(t[AREA0] * fresh[0, AREA0]), life.BIRTH_SIZE * size)
+            fresh[0, AREA0] = np.sqrt(spread_area * fresh[0, AREA0])
             t[:] = fresh[0]
+            # start with the size at which a round cell is as large as the half it comes from
+            adult = life.ROUND_AREA * t[AREA0] / np.sqrt(life.flatness(t[BASE_R], t[AREA0]))
+            t[AREA0] *= max(1.0, ball / adult) ** 2
+            s[GROWTH] = min(1.0, ball / adult)
             t[EXPR_H2B:] = inherited                # sisters keep the expression level of the clone
             s[STAGE], s[CLOCK], s[AGE], s[ROUND_TARGET] = INTERPHASE, 0.0, 0.0, 1.0
-            s[GROWTH] = life.BIRTH_SIZE * size / t[AREA0]
             s[NUC_ANG] = spindle + 0.5 * np.pi
             s[SPINDLE] = np.arctan2(sign * u[1], sign * u[0])           # away from the sister
             s[POL] = np.arctan2(sign * u[1], sign * u[0]) + rng.normal(0.0, 0.5)
