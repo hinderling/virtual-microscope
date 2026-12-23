@@ -350,7 +350,7 @@ class OptoErkSim(ModularOpticsMixin):
                         k, a = rng.randint(n), rng.uniform(0.0, 2.0 * np.pi)
                         cand = xy[k] + (r + rad[k]) * rng.uniform(0.98, 1.1) * np.array([np.cos(a), np.sin(a)])
                     else:                       # the first islands lie where the stage starts
-                        cand = rng.uniform(-lim, lim, 2) if n > 3 else rng.uniform(-1.0, 1.0, 2) * min(lim, 110.0)
+                        cand = rng.uniform(-lim, lim, 2) if n > 2 else rng.uniform(-1.0, 1.0, 2) * min(lim, 110.0)
                     if well_sdf(cand[0], cand[1], self.well_half, self.corner_radius)[0] > -(r + 2.0):
                         continue
                     gap = np.hypot(*(xy[:n] - cand).T) - (rad[:n] + r)

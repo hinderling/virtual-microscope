@@ -266,7 +266,7 @@ class CellRenderer:
         bar = form[:, life.F_LOBE] * (0.60 - 0.08 * segregated - 0.08 * (stage != MITOSIS))
         a, b = a + (bar - a) * plate, b + (1.75 - 0.35 * np.maximum(segregated, stage != MITOSIS) - b) * plate
         ang = st[:, cl.NUC_ANG].copy()
-        nr = _oval(a[:, None], b[:, None], _ANG[None, :] - ang[:, None], 2.0 + 2.2 * plate[:, None])
+        nr = _oval(a[:, None], b[:, None], _ANG[None, :] - ang[:, None], 2.0 + 1.2 * plate[:, None])
         shape_h = stack("nuc_h").reshape(-1, 5, 2) * (1.0 + 1.1 * cond)[:, None, None] * (1.0 - 0.8 * collapse)[:, None, None]
         shape_h *= np.where(stage == MITOSIS, 1.0 - ease(clock, 14.0, 20.0), ease(age, 0.0, 8.0))[:, None, None]
         ca, sa = [], []

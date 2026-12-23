@@ -32,7 +32,8 @@ Crawling (adhere - protrude - pull - release)
 * **Contact.**  Where the edge meets a neighbour the lamellipodium collapses over about
   a second and polarity turns away (contact inhibition of locomotion).  Edges that stay
   together form a junction: it closes the cleft, pulls both cells into one curved border,
-  is stretched when one of them walks off, and finally peels open.
+  is stretched when one of them walks off, and finally peels open.  Signalling loosens it, so
+  that light can lead a cell out of its island.
 
 Cells also divide and die, see ``life.py``.
 
@@ -57,7 +58,7 @@ R_MAX = 3.0             # outline limit, in units of base_r
 
 # ── protrusion ────────────────────────────────────────────────────────
 PROTRUDE = 1.7          # um/s: lamellipodial speed of a resting cell ...
-PROTRUDE_DRIVE = 3.6    # ... and what full signalling activity adds
+PROTRUDE_DRIVE = 3.5    # ... and what full signalling activity adds
 SIDEWAYS = 0.75         # speed of its flanks, relative to its front
 LAMEL_TAU = 0.9         # s: assembly / collapse time of a lamellipodium
 SHEET_TAU = 3.0         # s: time in which a stretch of edge flattens or thickens
@@ -76,6 +77,7 @@ TENSION = 6.0           # a stretched tail is too tense to protrude
 SLACK = 0.30            # how much a slack cell relaxes its quiet, unattached edges
 AREA_K = 8.0            # um/s per relative excess area
 LINE_TENSION = 3.0      # um^2/s: smooths the edge, rounds off corners
+STEEP, FILL = 1.6, 2.6  # slope dr/(r dtheta) from which a flank fills up, and how fast (/s)
 CORTEX = 1.5            # um/s: contraction of an unattached edge
 TAPER = 0.6            # um/s: extra pull on the flanks behind the nucleus (one end narrower)
 LAP = 3.0               # um by which thin lamellae slide over or under a neighbour
@@ -137,6 +139,7 @@ KTR_NOISE_STD = 0.03    # stationary std of the baseline noise
 KTR_BASE = 0.05         # mean baseline activity (0..0.1 band)
 
 GRIP, LETTING_GO = 1.0, 2.0         # adhesion states (0 = free slot)
+REF_VMAX = 4.5          # um/s: a reference point lags when a cell loses a large lobe at once
 _TWO_PI = 2.0 * np.pi
 _DTH = _TWO_PI / N_VERT
 _ANG = np.arange(N_VERT) * _DTH
@@ -509,8 +512,10 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
 
         # 5. normal velocity of the edge
         push = PROTRUDE * (0.7 + 0.6 * tr[VIGOUR]) + PROTRUDE_DRIVE * drive
-        vx = gx / 0.6                   # reference point relaxes to the centroid
-        vy = gy / 0.6
+        vx, vy = gx / 0.6, gy / 0.6     # reference point relaxes to the centroid, without a rush
+        fast = 1.0 / np.sqrt(1.0 + (vx * vx + vy * vy) / (REF_VMAX * REF_VMAX))
+        vx *= fast
+        vy *= fast
         fan = 0.0
         for v in range(nv):
             c = _COS[v] * cp + _SIN[v] * sp
@@ -554,7 +559,7 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
                 if vel > 0.0:
                     vel *= min(1.0, -over / CONTACT_NEAR)
                 # both edges are drawn into the cleft; a wide one does not hold
-                vel -= JUNCTION_K * (0.4 + 0.6 * cohesion) * junction[i, v] * over / (1.0 + (over / JUNCTION_REACH) ** 4)
+                vel -= JUNCTION_K * (0.4 + 0.6 * cohesion) * (1.0 - 0.7 * drive) * junction[i, v] * over / (1.0 + (over / JUNCTION_REACH) ** 4)
             # the cortex cannot cut into the nucleus
             room = (nx * _COS[v] + ny * _SIN[v]) + nuc_r + NUC_MARGIN - rv
             if room > 0.0:
@@ -574,6 +579,10 @@ def crawl(lo, hi, dt, centers, velocities, r, lamel, sheet, cil, junction, light
             m2 = rv * rv + d1 * d1
             smooth = free * min(LINE_TENSION * (1.0 + 45.0 * (1.0 - spread) ** 2 + 5.0 * drive * lamel[i, v]) / m2, 0.22 * _DTH * _DTH / dt)
             curv = smooth * (rp + rm - 2.0 * rv) / (_DTH * _DTH) - smooth * (rv + 2.0 * d1 * d1 / rv)
+            # lobes and tails have a broad base: a flank that runs straight at the nucleus fills up
+            cliff = max(abs(rp - rv), abs(rm - rv)) / (rv * _DTH) - STEEP
+            if cliff > 0.0:
+                curv += FILL * _ease(cliff / 3.0) * (rp + rm - 2.0 * rv)
             drift = -(vx * _COS[v] + vy * _SIN[v]) + (-vx * _SIN[v] + vy * _COS[v]) * d1 / rv
             drdt[v] = normal + curv + drift
         cleave = form[i, F_CLEAVE]
