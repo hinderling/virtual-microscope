@@ -873,13 +873,14 @@ class PlateReaderSim:
         from virtual_microscope.backends.plate_reader import photo
         from virtual_microscope.backends.plate_reader.assay import Stirring
 
-        if self._stirring is None or self._stirring.course is not course:
+        # only the plate in the reader keeps its streaks; pictures of other plates start afresh
+        ours = course is self._course and t == self.assay_time
+        stirring = self._stirring if ours else None
+        if stirring is None:
             stirring = Stirring(course, self._seed, camera.dissolving_from())
             stirring.advance_to(t)
-            if course is self._course:
+            if ours:
                 self._stirring = stirring
-        else:
-            stirring = self._stirring
         reaction = course.reaction(t)
         glow = None
         if camera.protocol.plate != "clear":

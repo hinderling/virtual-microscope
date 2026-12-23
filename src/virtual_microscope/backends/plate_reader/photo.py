@@ -15,7 +15,6 @@ from numba import njit
 
 from virtual_microscope.backends.plate_reader import optics
 from virtual_microscope.backends.plate_reader.assay import (
-    CELL,
     GRID,
     HALF,
     N_COLS,
@@ -32,7 +31,7 @@ WELL_X = np.tile((np.arange(N_COLS) - 5.5) * optics.PITCH, N_ROWS)
 WELL_Y = np.repeat((np.arange(N_ROWS) - 3.5) * optics.PITCH, N_COLS)
 DETAIL = 90                      # texture samples across a well floor
 _BUMP_PX = 12.0                  # samples per mm of the plate surface maps
-_PAD_PX = 5.0                    # samples per mm of the light pad (240 x 180 mm)
+_PAD_PX = 7.0                    # samples per mm of the light pad (240 x 180 mm)
 
 # Ceiling lights seen from the plate: (direction x/z, y/z, half length, half width, angle, power).
 # They only show as small glints where the curved liquid mirrors them.
@@ -54,7 +53,6 @@ class WellState:
     pattern: np.ndarray       # streaks, relative concentration (96, GRID, GRID)
     glow: np.ndarray | None = None       # emission of glowing assays (0 to ~1)
     time: float = 0.0                    # protocol time, moves bubbles
-    since_fill: np.ndarray | None = None
     dispenser_x: float | None = None
 
 
@@ -173,11 +171,17 @@ def plate_surface(seed: int, protocol: Protocol, row_groups, dye_rgb):
     px, py = at(rng.uniform(-50, 8), 34.7)
     _paste_max(ink, word, px, py)
     for y in row_groups:
-        n = 60
-        x = np.linspace(rng.uniform(-58, -55), rng.uniform(53, 56), n)
-        dy = cv2.GaussianBlur(rng.normal(0, 1, (1, n)).astype(np.float32), (0, 0), 7).ravel()
-        px, py = at(x, y + dy * 0.9 + rng.normal(0, 0.15) + np.linspace(0, rng.normal(0, 0.5), n))
-        _stroke(ink, np.column_stack([px, py]), 1.0, 0.55 * s)
+        # nobody draws 11 cm in one go: the hand is set down again, a little off
+        stops = np.concatenate([[rng.uniform(-58, -55)], np.sort(rng.uniform(-35, 35, 2)),
+                                [rng.uniform(52, 57)]])
+        drift = y + rng.normal(0, 0.2)
+        for x0, x1 in zip(stops[:-1] - rng.uniform(0, 2.5, 3), stops[1:]):
+            n = max(8, int(x1 - x0))
+            dy = cv2.GaussianBlur(rng.normal(0, 1, (1, n)).astype(np.float32), (0, 0), 5).ravel()
+            slope = np.linspace(0, rng.normal(0, 0.45), n)
+            px, py = at(np.linspace(x0, x1, n), np.clip(drift + 0.9 * dy + slope, y - 0.9, y + 0.9))
+            _stroke(ink, np.column_stack([px, py]), 1.0, rng.uniform(0.42, 0.6) * s)
+            drift += slope[-1] + rng.normal(0, 0.22)
     # the felt tip skips on polystyrene
     patchy = cv2.GaussianBlur(rng.normal(0, 1, (h // 2, w // 2)).astype(np.float32), (0, 0), 1.6)
     patchy = cv2.resize(patchy, (w, h)) * 2.2
@@ -221,8 +225,11 @@ def plate_surface(seed: int, protocol: Protocol, row_groups, dye_rgb):
     return relief, np.ascontiguousarray(tint, np.float32)
 
 
-def light_pad(seed: int) -> np.ndarray:
-    """Brightness of the light pad under the plate, 240 x 180 mm: uneven, dusty, scratched."""
+def light_pad(seed: int, lit: bool = True) -> np.ndarray:
+    """Brightness of the light pad under the plate, 240 x 180 mm: uneven, dusty, scratched.
+
+    Glowing plates are photographed with the pad off (``lit=False``).
+    """
     rng = np.random.default_rng(seed + 880)
     w, h = int(240 * _PAD_PX), int(180 * _PAD_PX)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -241,7 +248,61 @@ def light_pad(seed: int) -> np.ndarray:
         rr = np.hypot(xx - x, yy - y) / (r * (1 + 0.07 * np.cos(2 * ang + r) + 0.05 * np.cos(5 * ang)))
         dark += 0.10 * np.exp(-(((rr - 1) / 0.06) ** 2)) + 0.03 * (rr < 1)
     dark = cv2.GaussianBlur(dark, (0, 0), 0.7)
-    return (pad * (1.0 - np.clip(dark, 0, 0.85))).astype(np.float32)
+    pad = (pad * (1.0 - np.clip(dark, 0, 0.85))).astype(np.float32)
+    return _nest(rng, pad, 0.05) if lit else _nest(rng, 0.03 * pad, 0.0)
+
+
+def _nest(rng, pad, glare):
+    """Lay the plate holder over the pad: black anodised aluminium with a window for the plate."""
+    h, w = pad.shape
+    k = _PAD_PX
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    x, y = (xx - w / 2) / k, (yy - h / 2) / k
+    turn = rng.normal(0, 0.003)              # the plate never sits quite square in it
+    x, y = x + turn * y, y - turn * x
+    qx, qy = np.abs(x) - 67.2 + 5.0, np.abs(y) - 46.6 + 5.0
+    d = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - 5.0
+    # stops that the plate is pushed against, and a sprung finger on the other side
+    for cx, cy, ax, ay in ((-65.6, -24, 1.9, 3.2), (-65.6, 25, 1.9, 3.2), (-31, 44.7, 3.4, 2.1),
+                           (65.7, 8, 1.9, 5.5)):
+        px, py = np.abs(x - cx) - ax + 1.0, np.abs(y - cy) - ay + 1.0
+        stop = np.hypot(np.maximum(px, 0), np.maximum(py, 0)) + np.minimum(np.maximum(px, py), 0) - 1.0
+        d = np.maximum(d, -stop)
+    blasted = cv2.GaussianBlur(rng.normal(0, 1, (h, w)).astype(np.float32), (0, 0), 0.8) * 0.5
+    cloudy = cv2.resize(rng.normal(0, 1, (12, 16)).astype(np.float32), (w, h),
+                        interpolation=cv2.INTER_CUBIC)
+    metal = 0.050 * (1.0 + 0.24 * blasted + 0.05 * cloudy) * (1.0 - 0.0022 * (x + y))
+    metal += glare * np.exp(-np.maximum(d, 0) / 3.0)            # glare of the pad next to it
+    # the milled edge catches light; its coat is worn off here and there
+    wear = cv2.resize(rng.normal(0, 1, (h // 9, w // 9)).astype(np.float32), (w, h),
+                      interpolation=cv2.INTER_CUBIC)
+    gy, gx = np.gradient(cv2.GaussianBlur(d, (0, 0), 2.0), 1.0 / k)
+    facing = np.clip(0.42 + 0.75 * (gy - gx), 0.08, 1.2)        # the room light comes from one side
+    bright = 0.13 if glare > 0 else 0.055
+    metal += np.exp(-(((d - 0.35) / 0.28) ** 2)) * facing * bright * (1 + 0.4 * np.clip(wear, -1, 3))
+    marks = np.zeros((h, w), np.float32)
+    for _ in range(38):                      # scratches down to the bare metal
+        pts = _curve(rng, (rng.uniform(0, w), rng.uniform(0, h)), rng.uniform(2, 24) * k, 0.10)
+        _stroke(marks, pts, float(rng.uniform(0.03, 0.12)), 1)
+    for _ in range(110):                     # dust
+        c = (int(16 * rng.uniform(0, w)), int(16 * rng.uniform(0, h)))
+        cv2.circle(marks, c, int(16 * k * rng.uniform(0.05, 0.16)), float(rng.uniform(0.05, 0.22)),
+                   -1, cv2.LINE_AA, 4)
+    # engraved corner mark: well A1 belongs here
+    sx, sy = int(w / 2 - 62.5 * k), int(h / 2 - 48.4 * k)
+    cv2.putText(marks, "A1", (sx, sy), cv2.FONT_HERSHEY_SIMPLEX, 0.112 * k, 0.26, 2, cv2.LINE_AA)
+    metal += cv2.GaussianBlur(marks, (0, 0), 0.6)
+    for cx, cy in ((-74, -55), (74, -55), (-74, 55), (74, 55), (0, -56.5), (0, 56.5)):   # screws
+        r = np.hypot(x - cx, y - cy)
+        ang = np.arctan2(y - cy, x - cx)
+        head = np.clip((3.0 - r) * k / 1.5, 0, 1)
+        shine = 0.075 + 0.05 * np.cos(ang + 2.2) * np.exp(-(((r - 2.6) / 0.35) ** 2))
+        socket = np.clip((1.35 - r * np.cos(np.mod(ang + cx, np.pi / 3) - np.pi / 6)) * k / 1.5, 0, 1)
+        metal = metal * (1 - head) + head * shine * (1 - 0.8 * socket)
+        metal *= 1 - 0.7 * np.exp(-(((r - 3.15) / 0.18) ** 2))
+    over = np.clip(d * k / 1.6 + 0.5, 0, 1)
+    pad = pad * (1.0 - 0.10 * np.exp(-np.maximum(-d, 0) / 1.2))  # the gap is a little darker
+    return (pad * (1 - over) + np.maximum(metal, 0.01) * over).astype(np.float32)
 
 
 def _disc_coords(n):
@@ -614,7 +675,7 @@ class PlateCamera:
         clear = p.plate == "clear"
         dye = p.product if clear else (0.05, 0.05, 0.05)
         relief, ink = plate_surface(self.seed, p, self._row_groups, dye)
-        pad = light_pad(self.seed) if clear else np.full((90, 120), 0.012, np.float32)
+        pad = light_pad(self.seed, lit=clear)
         lamps = ROOM_LAMPS
         layers, owners, inks = [], [], []
         self.surfaces = []
@@ -833,18 +894,44 @@ class PlateCamera:
 
         cover = np.zeros((h, w), np.float32)
         body = np.zeros((h, w), np.float32)
-        poly(cover, [(3.5, -170), (11, -170), (11, -22), (3.5, -22)], 1.0)      # arm
-        poly(body, [(3.5, -170), (11, -170), (11, -22), (3.5, -22)], 0.050)
-        block = [(-4.6, -37.5), (-3.6, -38.5), (3.6, -38.5), (4.6, -37.5), (4.6, 37.5), (3.6, 38.5),
-                 (-3.6, 38.5), (-4.6, 37.5)]
-        poly(cover, block, 1.0)
-        poly(body, block, 0.085)
-        poly(body, [(1.9, -37.8), (4.2, -37.4), (4.2, 37.4), (1.9, 37.8)], 0.20)  # lit chamfer
-        poly(body, [(-4.5, -37.4), (-3.5, -37.8), (-3.5, 37.8), (-4.5, 37.4)], 0.035)
-        for y in (-34.5, 0.0, 34.5):                                          # screws
-            q = px(0.9, y)
-            cv2.circle(body, (int(q[0] * 16), int(q[1] * 16)), int(16 * 1.5 * k), 0.028, -1,
-                       cv2.LINE_AA, 4)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        x0, y0 = px(0.0, 0.0)
+        x1, _ = px(1.0, 0.0)
+        mx, my = (xx - x0) / (x1 - x0), (yy - y0) / (x1 - x0)      # mm on the head
+        cloudy = cv2.resize(rng.normal(0, 1, (9, 12)).astype(np.float32), (w, h),
+                            interpolation=cv2.INTER_CUBIC)
+
+        def part(corners, brightness):
+            """A solid piece of the head with its own shading."""
+            mask = np.zeros((h, w), np.float32)
+            poly(mask, corners, 1.0)
+            cover[:] = np.maximum(cover, mask)
+            body[:] = body * (1 - mask) + mask * brightness
+
+        # extruded rail with its slots, held by a bracket
+        slot = np.exp(-(((mx - 7.2) / 0.75) ** 2)) + 0.5 * np.exp(-(((mx - 4.4) / 0.3) ** 2))
+        rail = 0.066 + 0.05 * np.exp(-(((mx - 9.7) / 0.6) ** 2)) + 0.022 * cloudy * 0.4
+        part([(3.7, -170), (10.8, -170), (10.8, -25.0), (10.2, -24.2), (4.3, -24.2), (3.7, -25.0)],
+             rail * (1 - 0.72 * np.clip(slot, 0, 1)) * (1 + 0.004 * (my + 30)))
+        part([(3.0, -36.6), (11.6, -36.6), (12.2, -36.0), (12.2, -29.6), (11.6, -29.0), (3.0, -29.0)],
+             0.125 + 0.05 * np.exp(-(((my + 36.0) / 0.6) ** 2)) + 0.012 * cloudy)
+        # block: the room lamp lies as a long soft sheen on its rounded shoulder
+        sheen = np.exp(-(((mx - 2.7) / 0.95) ** 2)) * (0.17 + 0.09 * np.sin(0.055 * my + 1.0))
+        block = [(-4.6, -37.3), (-4.2, -38.2), (-3.4, -38.6), (3.4, -38.6), (4.2, -38.2), (4.6, -37.3),
+                 (4.6, 37.3), (4.2, 38.2), (3.4, 38.6), (-3.4, 38.6), (-4.2, 38.2), (-4.6, 37.3)]
+        part(block, (0.105 + sheen - 0.045 * np.clip((-2.6 - mx) / 1.6, 0, 1)
+                     + 0.035 * np.exp(-(((my + 37.8) / 0.7) ** 2))
+                     - 0.05 * np.exp(-(((mx - 0.95) / 0.22) ** 2)) + 0.010 * cloudy))
+        # maker's plate and screws
+        part([(1.2, 9.0), (3.8, 9.0), (3.8, 24.0), (1.2, 24.0)],
+             0.36 - 0.17 * (np.abs(mx - 2.0) < 0.28) * (np.mod(my, 2.1) < 1.6)
+             - 0.12 * (np.abs(mx - 3.0) < 0.2) * (np.mod(my + 0.7, 3.4) < 2.3))
+        for sx, sy in ((2.3, -34.5), (2.3, 0.0), (2.3, 34.5), (5.6, -32.8), (9.6, -32.8)):
+            r = np.hypot(mx - sx, my - sy)
+            ang = np.arctan2(my - sy, mx - sx)
+            m = np.clip((1.45 - r) * k * 0.7 + 0.5, 0, 1)
+            screw = np.where(r < 0.75, 0.018, 0.15 + 0.10 * np.cos(ang + 0.9))
+            body[:] = body * (1 - m) + m * screw
         body = cv2.GaussianBlur(body, (0, 0), 0.25 * k)
         # tubes: milky silicone, brighter where the pad shines through
         for r in range(N_ROWS):
@@ -854,9 +941,11 @@ class PlateCamera:
             xs = -1.6 - 15.0 * bend * np.sin(np.pi * np.minimum(t * 1.15, 1)) * (0.45 + 0.07 * r)
             ys = y0 - (y0 + 175.0) * t**1.5
             q = np.array([px(a, b, 6.0) for a, b in zip(xs + 9.0 * t, ys)])
-            _stroke(cover, q, 0.72, 1.9 * k)
-            _stroke(body, q, 0.30, 1.9 * k)
-            _stroke(body, q + [0.35 * k, 0], 0.46, 0.7 * k)
+            # clear silicone: its walls bend the light away, the bore lets it through
+            _stroke(cover, q, 0.80, 2.1 * k)
+            _stroke(body, q, 0.24, 2.1 * k)
+            _stroke(cover, q, 0.62, 1.1 * k)
+            _stroke(body, q, 0.50, 1.1 * k)
             c = px(-1.6, y0)
             cv2.circle(cover, (int(c[0] * 16), int(c[1] * 16)), int(16 * 1.7 * k), 1.0, -1,
                        cv2.LINE_AA, 4)

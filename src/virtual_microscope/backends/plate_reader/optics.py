@@ -487,7 +487,7 @@ def _shade_opaque(o, albedo, lamps):
     """Room light on matte moulded plastic: soft light from above, darker down in the well."""
     px, py, pz, gx, gy, gz = o[11], o[12], o[13], o[14], o[15], o[16]
     if pz < 0.0:
-        return 0.0
+        return 0.25      # the holder beside the plate, in the same dim light
     lit = 0.0
     for k in range(lamps.shape[0]):
         a, b = lamps[k, 0], lamps[k, 1]
