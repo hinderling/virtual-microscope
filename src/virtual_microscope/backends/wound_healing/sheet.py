@@ -1,23 +1,19 @@
-"""Mechanics of an epithelial sheet with a living free edge.
+"""An epithelial sheet with a living free edge: what cells want and do.
 
-The sheet is described by two coupled objects:
+:mod:`.bodies` moves the borders of deformable cells.  This module holds everything that a
+cell "decides" and remembers:
 
-* **Cell bodies** are soft particles ``(x, y, r)`` held together by cadherin-like
-  adhesion.  They crawl only as far as something grips the substrate: a cell with a
-  lamellipodium is pulled towards it, its followers are dragged along through their
-  junctions and gradually polarise in the direction in which their neighbours move.
-* **The covered area** is a level set ``phi`` on a grid fixed to the substrate: the
-  signed distance to the free edge (> 0 below cells, < 0 on bare plastic).  Every edge
-  cell pushes this front outwards up to the reach of its lamellipodium.  The local
-  activity fluctuates, so the edge protrudes and retracts; line tension (an actin
-  cable) smooths it and closes small holes like a purse string.  The front does not
-  move because a body moves, it stays where it adheres.
+* **At the free edge** a cell flattens, extends a ruffling lamellipodium and crawls onto the
+  bare plastic.  Some edge cells become leaders: larger, faster, with a broad lamella, each
+  followed by a train of cells that crawl after it.  This is how fingers form.
+* **Behind it** cells polarise in the direction in which their neighbours move (contact
+  following), and the pull on their junctions stretches them.
+* **Wounding** makes the edge recoil first; leaders recover first.
+* **The cell cycle** runs through rounding, metaphase, cleavage and respreading.  Stretched
+  cells divide more often, crowded ones not at all, and squeezed cells are extruded.
 
-Two fronts that meet simply merge.  The junction between them then matures slowly
-(``mature``), and the thin zone thickens at a limited rate, so nothing jumps.
-
-The tissue continues ``pad`` px beyond the imaged world.  Cells flow in from there as
-the sheet advances; that reservoir is refilled only where no camera can see it.
+The tissue continues ``pad`` px beyond the imaged world.  Cells flow in from there as the
+sheet advances; stretched cells of that reservoir simply split in two, unseen.
 
 Lengths are world pixels (1 um), times are simulation steps.
 """
@@ -30,83 +26,69 @@ import cv2
 import numpy as np
 from numba import njit
 
-from virtual_microscope.backends.cleavage_furrow.tissue import (
-    CONTACT,
-    N_DIR,
-    N_GRAN,
-    N_NUCL,
-    _diffuse,
-    _neighbour_pairs,
-    cell_extents,
-)
+from virtual_microscope.backends.cleavage_furrow.tissue import _sway
+from virtual_microscope.backends.wound_healing import bodies as bd
+from virtual_microscope.backends.wound_healing.bodies import GRID, NOISE, XI
 
-GRID = 2.0            # node spacing of the level set
-FAR = 60.0            # cap of the signed distance
 R_REF = 21.5          # cell radius to which the lengths below refer
 
-# Cell mechanics (rates per step)
-STIFF = 0.13          # relaxation of overlap between neighbours
-COHESION = 0.75       # strength of cadherin contacts relative to repulsion
-CRAWL = 1.05          # speed of a fully polarised edge cell at the default migration speed ...
-EDGE_PULL, LEADER_PULL = 0.55, 2.8      # ... of ordinary edge cells and of leaders
-TRAIN_PULL = 1.9     # crawling of the cells that follow a leader in single file
-FOLLOW = 0.62         # crawling of followers relative to edge cells
-ADHESION_TAU = 4.0    # steps in which traction builds up or is let go as focal adhesions turn over
-TOP_SPEED = 2.4       # px/step a body approaches however hard it is pulled (force-velocity relation)
-POL_TAU = 7.0         # steps in which a follower aligns with its neighbours' motion
-CENTRING = 0.035      # pull of the body towards the middle of its territory (per step)
-ROAM_SD, ROAM_TAU = 0.05, 30.0   # weak persistent motility of every cell
+# Bodies
+STIFFNESS = 2.6       # border speed per unit of relative area excess
+CROWDING = 1.03       # preferred area of the confluent sheet relative to the space it has
+WOBBLE = 0.60         # restlessness of borders (px / step)
+CABLE = 5.0           # shortening of concave free edges by an actin cable
+SUB_STEP = 0.34
+FOLLOW_TAU = 2.6      # steps in which the cell body catches up with its borders
+FOLLOW_MAX = 11.0     # ... from this distance at most (limits its speed)
+
+# Crawling (px / step at the default migration speed)
+EDGE_CRAWL, LEADER_CRAWL, TRAIN_CRAWL = 0.42, 1.35, 1.0
+CONTACT_FOLLOWING = 0.80     # share of the neighbours' velocity that a cell takes over
+POL_TAU = 7.0         # steps in which it does so
+ROAM_SD, ROAM_TAU = 0.10, 30.0      # weak persistent motility of every cell
+ADHESION_TAU = 4.0    # traction builds up and is let go as focal adhesions turn over
 
 # Free edge
-LAM_EDGE = 9.0        # reach of an ordinary lamellipodium beyond the cell body ...
-LAM_LEADER = 32.0     # ... and that of a leader cell
-LAM_TAU = 9.0
-BLEND = 8.0           # overlap of neighbouring lamellipodia
-EDGE_GAIN = 0.25      # approach of the edge to its momentary reach
-V_PROTRUDE, V_RETRACT = 1.7, 1.2
-ACTIVITY = 1.9        # protrusion-retraction fluctuations relative to the reach
-CABLE = 1.8           # line tension
-CABLE_CONCAVE = 10.0   # purse string: stronger where the edge is concave
+PROTRUSION = 1.5      # drive of the edge at full activity
+ACTIVITY = 0.85       # its fluctuations: where negative enough the edge retracts
+LAM_EDGE, LAM_LEADER, LAM_TAU = 7.0, 26.0, 9.0      # reach beyond the cell body
 RING_CELLS = 22.0     # wounds smaller than this many cells are closed by a joint contractile ring ...
-RING_LAM, RING_PULL, RING_CABLE = 6.0, 0.55, 0.6      # ... which adds to reach, crawling and line tension
-FILO_RATE = 0.035     # filopodia started per step by a spread edge cell
-FILO_GROW, FILO_LIFE = 3.0, 13.0   # steps to extend; steps until it has shrunk back
-BAY_GRIP = 22.0       # px; bays between two cells are held by both and do not retract
+RING_LAM, RING_CABLE = 8.0, 1.3                    # ... which adds to reach and line tension
 
 # Response to wounding
-TORN, TEAR = 6.0, 4.0   # smoothing and unevenness of a torn edge
 SHOCK_TAU = 7.0       # recoil and lag before spreading starts
-RECOIL = 0.34         # contraction of a wounded edge cell / radius
+RECOIL = 0.34         # contraction of a wounded edge cell / its area
 SPREAD_TAU = 13.0     # flattening of edge cells
-SPREAD_AREA = 0.13    # gain in radius of a spread edge cell ...
-LEADER_AREA = 0.27    # ... and the extra gain of a leader
-LEADER_GAP = 165.0    # minimum distance between leader cells of the same front
-LEADER_ROOM = 30.0    # bare substrate ahead that a leader needs; small holes close as purse strings
-LEADER_RATE = 0.10
-LEADER_TAU = 6.0
-LOOSE = 0.85          # loss of cohesion of a leader with the cells beside it
+SPREAD_AREA, LEADER_AREA = 0.30, 0.85               # gain in area
+LEADER_GAP = 150.0    # minimum distance between leader cells of the same front
+LEADER_ROOM = 34.0    # bare substrate ahead that a leader needs
+LEADER_RATE, LEADER_TAU = 0.10, 6.0
 TRAIN = (2, 4)        # cells that a leader takes along
 THIN_TAU = 40.0       # cells that were stretched regain their height
-FOLD_TAU = 16.0       # folded stretches of a torn edge unfold
 JUNCTION_TAU, JUNCTION_LOSS = 20.0, 5.0   # growth / disassembly of E-cadherin contacts
+RUFFLE_TIME = 11.0    # steps between successive ruffles
+FILL_TAU = 7.0        # cytoplasm flows into a new lamella with this delay
 
 # Cell cycle: one timer runs through rounding, metaphase, separation and respreading
-DIVISION_RATE = 1.0 / 1700.0      # of cells that have room; crowding (overlap / radius) stops it
-ROOMY, CRAMPED = 0.10, 0.55
-GROW_IN = 12.0        # steps in which a cell added to the reservoir reaches its full size
+DIVISION_RATE = 1.0 / 1700.0      # of cells that have room
 REGROW = 4.0          # cells that were stretched divide more often
-M_ROUND, M_SPLIT, M_APART, M_FLAT = 13.0, 23.0, 36.0, 62.0
+M_ROUND, M_SPLIT, M_APART, M_FLAT = 11.0, 23.0, 36.0, 60.0
+SISTER_GAP = 0.76     # half the final distance of round daughters / radius of their mother
 ROUND_R = 0.60        # radius of a mitotic cell relative to the spread cell
 GROWTH_DUR = 90.0
-EXTRUDE_RATE, EXTRUDE_DUR = 1.0 / 900.0, 55.0   # removal of squeezed cells from a crowded layer
-CROWDED = 1.0         # relative overlap above which cells are extruded
+EXTRUDE_RATE, EXTRUDE_DUR = 1.0 / 350.0, 50.0   # removal of squeezed cells from a crowded layer
+GOOD_AREA = 0.85      # cells below this share of their preferred area do not divide ...
+TIGHT = 0.80          # ... and below this one they are extruded
 
 # Fluctuations: (standard deviation, correlation time)
-SHAPE_SD = np.repeat([0.105, 0.050, 0.028, 0.018], 2)   # outline harmonics 2..5
-SHAPE_TAU = np.repeat([75.0, 50.0, 35.0, 25.0], 2)
-NUC_SD = np.repeat([0.045, 0.030, 0.016, 0.009], 2)
-SPIN_SD, SPIN_TAU = 0.006, 25.0
-DRIFT_SD, DRIFT_TAU = 0.05, 60.0
+NUC_SD = np.repeat([0.055, 0.040, 0.020, 0.011], 2)      # nuclear outline, harmonics 2..5
+SPIN_SD, SPIN_TAU = 0.010, 25.0
+DRIFT_SD, DRIFT_TAU = 0.06, 60.0
+
+N_NUCL = 5            # nucleoli per nucleus, at most
+N_VES = 34            # vesicles and droplets that are drawn one by one, per cell
+N_DIR = 32            # directions in which outlines are sampled
+OUTLINE_TAU = 3.0     # organelles follow a moving outline with this delay
 
 
 def smooth(x):
@@ -116,400 +98,187 @@ def smooth(x):
 
 
 class DriftingNoise:
-    """Periodic unit-variance noise maps that renew themselves continuously in place."""
+    """Periodic unit-variance noise maps that renew themselves smoothly in place.
 
-    PERIOD = 512
+    Three randomly shifted copies of a fixed map fade in and out one after the other; the
+    squares of their weights add up to one.  A map is a function of time only, so it does
+    not depend on the step size.
+    """
 
-    def __init__(self, sigmas, tau: float, seed: int):
-        self.tau = float(tau)
-        self.rng = np.random.default_rng(int(seed) * 6007 + 91)
-        n = self.PERIOD
+    COPIES = 3
+
+    def __init__(self, sigmas, life: float, seed: int, period: int = 512):
+        self.life = float(life)
+        self.seed = int(seed) & 0x7FFFFFFF
+        self.period = n = int(period)
         k = np.fft.fftfreq(n)
         k2 = k[:, None] ** 2 + k[None, :] ** 2
-        shape_rng = np.random.default_rng(20260711)
+        rng = np.random.default_rng(20260711)
         self.base = []
         for sig in sigmas:
-            f = np.fft.fft2(shape_rng.standard_normal((n, n))) * np.exp(-2.0 * (np.pi * sig) ** 2 * k2)
+            f = np.fft.fft2(rng.standard_normal((n, n))) * np.exp(-2.0 * (np.pi * sig) ** 2 * k2)
             t = np.real(np.fft.ifft2(f))
             self.base.append(((t - t.mean()) / t.std()).astype(np.float32))
-        self.now = [np.roll(b, tuple(self.rng.integers(0, n, 2)), (0, 1)) for b in self.base]
+        self.time = 0.0
+        self._keys: dict = {}
+        self._now: tuple | None = None
 
     def step(self, dt: float) -> None:
-        a = math.exp(-dt / self.tau)
-        for i, base in enumerate(self.base):
-            dy, dx = self.rng.integers(0, self.PERIOD, 2)
-            sign = 1.0 if self.rng.random() < 0.5 else -1.0
-            self.now[i] = cv2.addWeighted(
-                self.now[i], a, np.roll(base, (int(dy), int(dx)), (0, 1)), sign * math.sqrt(1.0 - a * a), 0.0)
+        self.time += float(dt)
+
+    def _key(self, layer: int, k: int, number: int) -> np.ndarray:
+        cached = self._keys.get((layer, k))
+        if cached is None or cached[0] != number:
+            rng = np.random.default_rng((self.seed, layer, k, number))
+            dy, dx = rng.integers(0, self.period, 2)
+            t = np.roll(self.base[layer], (int(dy), int(dx)), (0, 1))
+            cached = (number, np.ascontiguousarray(t if rng.random() < 0.5 else -t))
+            self._keys[(layer, k)] = cached
+        return cached[1]
+
+    @property
+    def now(self) -> list[np.ndarray]:
+        if self._now is None or self._now[0] != self.time:
+            out = []
+            for layer in range(len(self.base)):
+                acc = None
+                for k in range(self.COPIES):
+                    u = self.time / self.life + k / self.COPIES
+                    w = math.sqrt(2.0 / self.COPIES) * math.sin(math.pi * (u - math.floor(u)))
+                    t = self._key(layer, k, math.floor(u))
+                    acc = t * np.float32(w) if acc is None else cv2.scaleAdd(t, w, acc)
+                out.append(acc)
+            self._now = (self.time, out)
+        return self._now[1]
 
     def sample(self, k: int, x, y) -> np.ndarray:
         """Map ``k`` at the given positions."""
-        n = self.PERIOD
+        n = self.period
         return self.now[k][np.floor(y).astype(int) % n, np.floor(x).astype(int) % n]
 
-    def view(self, ox: float, oy: float, scale: float, h: int, w: int) -> list[np.ndarray]:
+    def view(self, ox: float, oy: float, scale: float, h: int, w: int, layers=None) -> list[np.ndarray]:
         """The maps resampled on an ``h x w`` viewport; they are fixed to the substrate."""
-        n = self.PERIOD
+        n = self.period
         i0, j0 = math.floor(ox) - 1, math.floor(oy) - 1
         cols, rows = (np.arange(a, a + int(math.ceil(b / scale)) + 4) % n for a, b in ((i0, w), (j0, h)))
         m = np.array([[1.0 / scale, 0.0, ox - i0 + 0.5 / scale - 0.5], [0.0, 1.0 / scale, oy - j0 + 0.5 / scale - 0.5]])
+        maps = self.now if layers is None else [self.now[k] for k in layers]
         return [cv2.warpAffine(t[rows][:, cols], m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                               borderMode=cv2.BORDER_REPLICATE) for t in self.now]
+                               borderMode=cv2.BORDER_REPLICATE) for t in maps]
 
 
 # ── Kernels ──────────────────────────────────────────────────────────────────
 
 @njit(cache=True)
-def _bin(x, y, x0, y0, size, nbx, nby):
-    head = np.full(nbx * nby, -1, np.int64)
-    link = np.empty(x.shape[0], np.int64)
-    for a in range(x.shape[0]):
-        i = min(max(int((x[a] - x0) / size), 0), nbx - 1)
-        j = min(max(int((y[a] - y0) / size), 0), nby - 1)
-        link[a] = head[j * nbx + i]
-        head[j * nbx + i] = a
-    return head, link
-
-
-@njit(cache=True)
-def grip(phi, box, x0, y0, h, x, y, r, width):
-    """Traction vector and free-edge length of every cell.
-
-    Each covered node near the edge belongs to the cell whose border is closest.  Only
-    area beyond the cell body pulls: that is the lamellipodium.
-    """
+def _settle(x, y, r, n_iter):
+    """Relax soft discs into an even but irregular packing."""
     n = x.shape[0]
-    tx = np.zeros(n)
-    ty = np.zeros(n)
-    arc = np.zeros(n)
-    size = 1.6 * r.max() + 34.0
-    nbx = int((phi.shape[1] * h) / size) + 1
-    nby = int((phi.shape[0] * h) / size) + 1
-    head, link = _bin(x, y, x0, y0, size, nbx, nby)
-    for j in range(box[2], box[3]):
-        yy = y0 + j * h
-        bj = min(int((yy - y0) / size), nby - 1)
-        for i in range(box[0], box[1]):
-            p = phi[j, i]
-            if p <= 0.0 or p >= width:
-                continue
-            xx = x0 + i * h
-            bi = min(int((xx - x0) / size), nbx - 1)
-            best = 1e9
-            who = -1
-            dist = 0.0
-            for jj in range(max(bj - 1, 0), min(bj + 2, nby)):
-                for ii in range(max(bi - 1, 0), min(bi + 2, nbx)):
-                    a = head[jj * nbx + ii]
-                    while a >= 0:
-                        d = math.sqrt((xx - x[a]) ** 2 + (yy - y[a]) ** 2)
-                        if d - r[a] < best:
-                            best = d - r[a]
-                            who = a
-                            dist = d
-                        a = link[a]
-            if who < 0:
-                continue
-            if p < 2.0 * h:
-                arc[who] += 0.5 * h
-            if best > -0.06 * r[who]:
-                q = h * h / (dist + 1e-6)
-                tx[who] += q * (xx - x[who])
-                ty[who] += q * (yy - y[who])
-    return tx, ty, arc
-
-
-@njit(cache=True)
-def crawl(x, y, r, vx, vy, polx, poly, actx, acty, follow, sister, apart, ahead, loose, top, dt, n_sub, crowd):
-    """Overdamped motion of the cell bodies, in place.
-
-    ``actx, acty`` is the traction of each cell on the substrate.  A body gives way to
-    the total force ever less as it nears the speed ``top`` (0: no limit).  Followers crawl along
-    their polarity, which relaxes towards the mean velocity of the neighbours: a cell that
-    is tugged at by the cell in front starts to walk after it.  ``loose`` cells have weak
-    junctions except with the cell ``ahead`` of them in a finger.
-    """
-    n = x.shape[0]
-    ia = np.empty(24 * n + 16, np.int64)
-    ib = np.empty(24 * n + 16, np.int64)
-    npair = _neighbour_pairs(x, y, r, np.arange(n), ia, ib)
-    fx = np.empty(n)
-    fy = np.empty(n)
-    ax = np.empty(n)
-    ay = np.empty(n)
-    cnt = np.empty(n)
-    sdt = dt / n_sub
-    turn = 1.0 - math.exp(-sdt / POL_TAU)
-    mix = 1.0 - math.exp(-sdt / 1.5)
-    for _ in range(n_sub):
-        fx[:] = 0.0
-        fy[:] = 0.0
-        ax[:] = 0.0
-        ay[:] = 0.0
-        cnt[:] = 0.0
-        crowd[:] = 0.0
-        for k in range(npair):
-            a = ia[k]
-            b = ib[k]
-            dx = x[b] - x[a]
-            dy = y[b] - y[a]
-            d = math.sqrt(dx * dx + dy * dy) + 1e-6
-            rest = CONTACT * (r[a] + r[b])
-            if sister[a] == b:
-                rest *= apart[a]
-            if d < rest:
-                f = rest - d
-                crowd[a] += f
-                crowd[b] += f
-            else:
-                s = (d - rest) / (0.6 * rest + 1e-6)
-                if s >= 1.0:
-                    continue
-                f = -COHESION * (d - rest) * (1.0 - s)
-                if ahead[a] != b and ahead[b] != a:
-                    f *= 1.0 - max(loose[a], loose[b])
-            fx[a] -= dx / d * f
-            fy[a] -= dy / d * f
-            fx[b] += dx / d * f
-            fy[b] += dy / d * f
-            ax[a] += vx[b]
-            ay[a] += vy[b]
-            ax[b] += vx[a]
-            ay[b] += vy[a]
-            cnt[a] += 1.0
-            cnt[b] += 1.0
+    for _ in range(n_iter):
         for a in range(n):
-            if follow > 1e-6 and cnt[a] > 0.0:
-                gx = ax[a] / (cnt[a] * follow)
-                gy = ay[a] / (cnt[a] * follow)
-                g = math.sqrt(gx * gx + gy * gy)
-                if g > 1.0:
-                    gx /= g
-                    gy /= g
-            else:
-                gx = 0.0
-                gy = 0.0
-            polx[a] += turn * (gx - polx[a])
-            poly[a] += turn * (gy - poly[a])
-            ux = STIFF * fx[a] + actx[a] + FOLLOW * follow * polx[a]
-            uy = STIFF * fy[a] + acty[a] + FOLLOW * follow * poly[a]
-            if top > 0.0:
-                g = (ux * ux + uy * uy) / (top * top)
-                g = 1.0 / math.sqrt(math.sqrt(1.0 + g * g))
-                ux *= g
-                uy *= g
-            vx[a] += mix * (ux - vx[a])
-            vy[a] += mix * (uy - vy[a])
-            x[a] += sdt * ux
-            y[a] += sdt * uy
-
-
-@njit(cache=True)
-def push_front(phi, box, x0, y0, h, x, y, reach, lam, vp, noise, activity, tension, dt, n_sub):
-    """Move the free edge by protrusion, retraction and line tension, in place."""
-    n = x.shape[0]
-    size = reach.max() + 22.0
-    nbx = int((phi.shape[1] * h) / size) + 1
-    nby = int((phi.shape[0] * h) / size) + 1
-    head, link = _bin(x, y, x0, y0, size, nbx, nby)
-    band = 3.2 * h
-    i0, i1, j0, j1 = max(box[0], 1), min(box[1], phi.shape[1] - 1), max(box[2], 1), min(box[3], phi.shape[0] - 1)
-    per = noise.shape[0]
-    sdt = dt / n_sub
-    # Only nodes that the edge can reach within ``dt`` take part
-    active = np.empty(((j1 - j0) * (i1 - i0), 2), np.int64)
-    m = 0
-    for j in range(j0, j1):
-        for i in range(i0, i1):
-            if abs(phi[j, i]) <= band + 2.0 * dt + 2.0:
-                active[m, 0] = j
-                active[m, 1] = i
-                m += 1
-    vel = np.zeros(m, np.float32)
-    new = np.empty(m, np.float32)
-    # Protrusive drive: evaluated once, it varies slowly compared with the edge motion
-    for q in range(m):
-        j, i = active[q]
-        yy = y0 + j * h
-        bj = min(int((yy - y0) / size), nby - 1)
-        xx = x0 + i * h
-        bi = min(int((xx - x0) / size), nbx - 1)
-        acc = 0.0
-        la = 0.0
-        va = 0.0
-        for jj in range(max(bj - 1, 0), min(bj + 2, nby)):
-            for ii in range(max(bi - 1, 0), min(bi + 2, nbx)):
-                a = head[jj * nbx + ii]
-                while a >= 0:
-                    c = reach[a] - math.sqrt((xx - x[a]) ** 2 + (yy - y[a]) ** 2)
-                    if c > -30.0:
-                        e = math.exp(c / BLEND)
-                        acc += e
-                        la += e * lam[a]
-                        va += e * vp[a]
-                    a = link[a]
-        if acc < 1e-4:
-            vel[q] = -V_RETRACT
-            continue
-        u = noise[int(math.floor(yy)) % per, int(math.floor(xx)) % per]
-        psi = BLEND * math.log(acc) + activity * la / acc * u
-        vel[q] = min(max(EDGE_GAIN * psi, -V_RETRACT), va / acc)
-    for _ in range(n_sub):
-        for q in range(m):
-            j, i = active[q]
-            c = phi[j, i]
-            new[q] = c
-            if abs(c) > band:
-                continue
-            l, rr, u, d = phi[j, i - 1], phi[j, i + 1], phi[j - 1, i], phi[j + 1, i]
-            f = vel[q]
-            gx = 0.5 * (rr - l)
-            gy = 0.5 * (d - u)
-            g2 = gx * gx + gy * gy
-            k = 0.0                 # curvature of the edge, > 0 where it is concave
-            if g2 > 1e-3:
-                gxy = 0.25 * (phi[j + 1, i + 1] - phi[j + 1, i - 1] - phi[j - 1, i + 1] + phi[j - 1, i - 1])
-                k = ((rr - 2.0 * c + l) * gy * gy - 2.0 * gx * gy * gxy + (d - 2.0 * c + u) * gx * gx) / (g2 * h * h)
-                k = min(max(k, -0.4), 0.4)
-            if f < 0.0 and k > 0.0:
-                f *= max(0.0, 1.0 - BAY_GRIP * k)
-            xm, xp, ym, yp = c - l, rr - c, c - u, d - c
-            if f > 0.0:
-                g = max(min(xm, 0.0) ** 2, max(xp, 0.0) ** 2) + max(min(ym, 0.0) ** 2, max(yp, 0.0) ** 2)
-            else:
-                g = max(max(xm, 0.0) ** 2, min(xp, 0.0) ** 2) + max(max(ym, 0.0) ** 2, min(yp, 0.0) ** 2)
-            out = c + sdt * f * math.sqrt(g) / h
-            out += sdt * tension * (CABLE_CONCAVE if k > 0.0 else CABLE) * k
-            new[q] = out
-        for q in range(m):
-            phi[active[q, 0], active[q, 1]] = new[q]
-
-
-@njit(cache=True)
-def redistance(phi, box, h):
-    """Restore the signed distance inside ``box`` by fast sweeping; the edge itself stays put."""
-    i0, i1, j0, j1 = box[0], box[1], box[2], box[3]
-    nx, ny = i1 - i0, j1 - j0
-    d = np.full((ny, nx), 1e6)
-    fixed = np.zeros((ny, nx), np.bool_)
-    for j in range(ny):
-        for i in range(nx):
-            c = phi[j0 + j, i0 + i]
-            ex = 1e6
-            ey = 1e6
-            for q in range(4):
-                di = (1, -1, 0, 0)[q]
-                dj = (0, 0, 1, -1)[q]
-                a, b = i0 + i + di, j0 + j + dj
-                if a < 0 or b < 0 or a >= phi.shape[1] or b >= phi.shape[0]:
+            fx = fy = 0.0
+            for b in range(n):
+                dx, dy = x[b] - x[a], y[b] - y[a]
+                rest = 0.952 * (r[a] + r[b])
+                d2 = dx * dx + dy * dy
+                if b == a or d2 > rest * rest:
                     continue
-                o = phi[b, a]
-                if (o > 0.0) != (c > 0.0):
-                    t = h * abs(c) / (abs(c) + abs(o) + 1e-9)
-                    if di != 0:
-                        ex = min(ex, t)
-                    else:
-                        ey = min(ey, t)
-            if ex < 1e5 or ey < 1e5:
-                ex = max(ex, 1e-6)
-                ey = max(ey, 1e-6)
-                d[j, i] = 1.0 / math.sqrt(1.0 / (ex * ex) + 1.0 / (ey * ey))
-                fixed[j, i] = True
-    change = 0.0
-    for s in range(8):
-        if s % 4 == 0:
-            if s and change < 0.05:
-                break
-            change = 0.0
-        for jj in range(ny):
-            j = jj if s % 4 < 2 else ny - 1 - jj
-            for ii in range(nx):
-                i = ii if s % 2 == 0 else nx - 1 - ii
-                if fixed[j, i]:
+                d = math.sqrt(d2) + 1e-6
+                fx -= dx / d * (rest - d)
+                fy -= dy / d * (rest - d)
+            x[a] += 0.12 * fx
+            y[a] += 0.12 * fy
+
+
+@njit(cache=True)
+def _tessellate(phi, org, box, x, y, r, ny, nx):
+    """Initial cell shapes: the additively weighted Voronoi partition, with soft borders."""
+    n, size = x.shape[0], phi.shape[1]
+    one = np.full((ny, nx), 1e6)
+    two = np.full((ny, nx), 1e6)
+    who = np.full((ny, nx), -1, np.int64)
+    for c in range(n):
+        org[c, 0] = int(x[c] / GRID) - size // 2
+        org[c, 1] = int(y[c] / GRID) - size // 2
+        for b in range(size):
+            for a in range(size):
+                i, j = org[c, 0] + a, org[c, 1] + b
+                if not (0 <= i < nx and 0 <= j < ny):
                     continue
-                a = min(d[j, i - 1] if i > 0 else 1e6, d[j, i + 1] if i < nx - 1 else 1e6)
-                b = min(d[j - 1, i] if j > 0 else 1e6, d[j + 1, i] if j < ny - 1 else 1e6)
-                m = min(a, b)
-                if m >= FAR:
+                e = math.sqrt((i * GRID - x[c]) ** 2 + (j * GRID - y[c]) ** 2) - r[c]
+                if e < one[j, i]:
+                    two[j, i], one[j, i], who[j, i] = one[j, i], e, c
+                elif e < two[j, i]:
+                    two[j, i] = e
+    for c in range(n):
+        for b in range(1, size - 1):
+            for a in range(1, size - 1):
+                i, j = org[c, 0] + a, org[c, 1] + b
+                if not (0 <= i < nx and 0 <= j < ny):
                     continue
-                if abs(a - b) >= h:
-                    t = m + h
-                else:
-                    t = 0.5 * (a + b + math.sqrt(2.0 * h * h - (a - b) ** 2))
-                if t < d[j, i]:
-                    change = max(change, min(d[j, i], FAR) - t)
-                    d[j, i] = t
-    for j in range(ny):
-        for i in range(nx):
-            v = min(d[j, i], FAR)
-            phi[j0 + j, i0 + i] = v if phi[j0 + j, i0 + i] > 0.0 else -v
+                e = math.sqrt((i * GRID - x[c]) ** 2 + (j * GRID - y[c]) ** 2) - r[c]
+                other = two[j, i] if who[j, i] == c else one[j, i]
+                f = 1.0 / (1.0 + math.exp(min(max(0.5 * (e - other) / XI, -30.0), 30.0)))
+                phi[c, b, a] = f if f > 1e-3 else 0.0
+        box[c] = np.array([1, size - 1, 1, size - 1])
 
 
-@njit(cache=True)
-def ripen(phi, mature, up, down):
-    """Junctions grow where cells are in contact (well behind the edge) and dissolve at the edge."""
-    for j in range(phi.shape[0]):
-        for i in range(phi.shape[1]):
-            p = phi[j, i]
-            m = mature[j, i]
-            if p <= 0.0:
-                mature[j, i] = 0.0
-            elif p < 19.0 or m < 1.0:
-                goal = min(max((p - 5.0) / 14.0, 0.0), 1.0)
-                mature[j, i] = m + (goal - m) * (up if goal > m else down)
-
-
-@njit(cache=True)
-def _territory(x0, y0, h, ny, nx, x, y, r, dead):
-    """Signed distance of every node to the border between dead and surviving cells."""
-    out = np.empty((ny, nx), np.float32)
-    for j in range(ny):
-        for i in range(nx):
-            a = 1e6
-            b = 1e6
-            for k in range(x.shape[0]):
-                d = math.sqrt((x0 + i * h - x[k]) ** 2 + (y0 + j * h - y[k]) ** 2) - r[k]
-                if dead[k]:
-                    a = min(a, d)
-                else:
-                    b = min(b, d)
-            out[j, i] = min(max(0.5 * (a - b), -FAR), FAR)
-    return out
-
-
-@njit(cache=True)
-def clip_to_front(ext, px, py, phi, x0, y0, h):
-    """Shorten outline radii ``ext[cell, direction]`` that run past the free edge."""
-    for m in range(ext.shape[0]):
-        for k in range(ext.shape[1]):
-            th = 2.0 * math.pi * k / ext.shape[1]
-            c, s = math.cos(th), math.sin(th)
-            t = 0.0
-            while t < ext[m, k]:
-                i = min(max(int((px[m] + t * c - x0) / h + 0.5), 0), phi.shape[1] - 1)
-                j = min(max(int((py[m] + t * s - y0) / h + 0.5), 0), phi.shape[0] - 1)
-                p = phi[j, i]
-                if p <= 0.0:
-                    ext[m, k] = max(t + p, 3.0)
+@njit(cache=True, fastmath=True)
+def _outlines(phi, org, ids, x, y, out):
+    """Distance from the centre of each cell to its border in ``N_DIR`` directions."""
+    size = phi.shape[1]
+    for k in range(ids.shape[0]):
+        c = ids[k]
+        u0, v0 = x[k] / GRID - org[c, 0], y[k] / GRID - org[c, 1]
+        for m in range(N_DIR):
+            th = 2.0 * math.pi * m / N_DIR
+            dx, dy = math.cos(th), math.sin(th)
+            last, t = 1.0, 0.0
+            r = 1.0
+            while True:
+                u, v = u0 + t * dx, v0 + t * dy
+                i, j = int(u), int(v)
+                if u < 0.0 or v < 0.0 or i >= size - 1 or j >= size - 1:
                     break
-                t += max(p, 1.0)
+                fu, fv = u - i, v - j
+                f = ((phi[c, j, i] * (1.0 - fu) + phi[c, j, i + 1] * fu) * (1.0 - fv)
+                     + (phi[c, j + 1, i] * (1.0 - fu) + phi[c, j + 1, i + 1] * fu) * fv)
+                if f < 0.5:
+                    r = max(t - 0.75 * (0.5 - f) / max(last - f, 1e-3), 0.5)
+                    break
+                last = f
+                t += 0.75
+                r = t
+            out[k, m] = r * GRID
 
 
-def centroid(ext: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Centroid of shapes given by their radius in evenly spaced directions."""
-    th = 2.0 * math.pi * np.arange(ext.shape[1]) / ext.shape[1]
-    area = 1.5 * np.sum(ext ** 2, axis=1)
-    return np.sum(ext ** 3 * np.cos(th), axis=1) / area, np.sum(ext ** 3 * np.sin(th), axis=1) / area
+@njit(cache=True)
+def _neighbour_flow(x, y, r, vx, vy, out):
+    """Mean velocity of the cells around each cell."""
+    n = x.shape[0]
+    for a in range(n):
+        sx = sy = sw = 0.0
+        for b in range(n):
+            if a == b:
+                continue
+            d2 = (x[a] - x[b]) ** 2 + (y[a] - y[b]) ** 2
+            q = 1.35 * (r[a] + r[b])
+            if d2 < q * q:
+                w = 1.0 - d2 / (q * q)
+                sx += w * vx[b]
+                sy += w * vy[b]
+                sw += w
+        out[a, 0] = sx / max(sw, 1e-6)
+        out[a, 1] = sy / max(sw, 1e-6)
 
 
 # ── Sheet ────────────────────────────────────────────────────────────────────
 
 class Sheet:
-    """All living cells, the free edge and the cosmetic state attached to them."""
+    """All living cells and the cosmetic state attached to them."""
 
-    _SCALARS = ("x", "y", "vx", "vy", "r0", "r", "polx", "poly", "roamx", "roamy", "lam", "leader",
-                "spread", "thin", "fold", "shock", "edge", "train", "headx", "heady", "mit", "leave", "axis", "age", "crowd", "rot", "since",
-                "gripx", "gripy", "fresh")
+    _SCALARS = ("x", "y", "vx", "vy", "r0", "r", "area", "polx", "poly", "roamx", "roamy", "swayx", "swayy", "lam",
+                "leader", "spread", "thin", "shock", "edge", "train", "headx", "heady", "mit", "leave", "axis", "age",
+                "strain", "rot", "since", "gripx", "gripy", "xx", "xy", "yy", "wobx", "woby")
 
     def __init__(self, width: int, height: int, n_cells: int, seed: int):
         self.width, self.height = float(width), float(height)
@@ -517,67 +286,93 @@ class Sheet:
         self.noise = np.random.default_rng(int(seed) * 104729 + 29)
         self.r_mean = math.sqrt(width * height / (math.pi * max(n_cells, 1)))
         self.size = float(np.clip(self.r_mean / R_REF, 0.6, 1.5))     # scales the lengths above
-        self.pad = max(80.0, 3.3 * self.r_mean)
+        self.pad = GRID * math.ceil(max(84.0, 3.6 * self.r_mean) / GRID)
+        self.gnx = int(round((self.width + 2.0 * self.pad) / GRID)) + 1
+        self.gny = int(round((self.height + 2.0 * self.pad) / GRID)) + 1
+        self.patch = int(np.clip(8 * math.ceil(5.4 * self.r_mean / GRID / 8.0), 40, 96))
         side = (self.width + 2.0 * self.pad) * (self.height + 2.0 * self.pad)
         n = int(round(n_cells * side / (self.width * self.height)))
         self.cap = 0
         self.alive = np.zeros(0, bool)
-        self._grow(int(1.6 * n) + 64)
+        self._grow(int(1.3 * n) + 32)
 
-        pts = np.empty((n, 2))
+        shape = (self.gny, self.gnx)
+        self.S = np.zeros(shape, np.float32)                # coverage by cells
+        self._work = [np.zeros(shape, np.float32) for _ in range(4)]
+        # The tissue goes on beyond the grid
+        ex = np.minimum(np.arange(self.gnx), np.arange(self.gnx)[::-1]) * GRID
+        ey = np.minimum(np.arange(self.gny), np.arange(self.gny)[::-1]) * GRID
+        self._rim = (1.0 / (1.0 + np.exp((np.minimum(ex[None], ey[:, None]) - 5.0) / XI))).astype(np.float32)
+        self.wobble = DriftingNoise((3.2,), 40.0, seed + 5, NOISE)          # restless borders
+        self.activity = DriftingNoise((3.4,), 15.0, seed + 6, NOISE)        # protrusion of the free edge
+        self.texture = DriftingNoise((6.5, 5.0, 9.0), 26.0, seed + 7)       # ruffles, unevenness of borders
+        self.rough = DriftingNoise((1.7, 1.7), 45.0, seed + 8)              # fine irregularity of borders
+        self.ruffle_phase = 0.0
+
+        x, y = self._pack(n)
+        self.packing = DriftingNoise((9.0, 42.0), 240.0, seed + 77)   # patches of loose and dense tissue
+        patch = self.packing.sample(1, x, y)
+        r0 = self.r_mean * np.clip(np.exp(self.rng.normal(0.0, 0.17, n) - 0.10 * patch), 0.66, 1.5)
+        _settle(x, y, r0, 120)
+        # Rescale slightly so that exactly ``n_cells`` lie inside the imaged world
+        cx, cy = 0.5 * self.width, 0.5 * self.height
+        far = np.maximum(np.abs(x - cx) / cx, np.abs(y - cy) / cy)
+        rank = np.argsort(far)
+        m = int(np.clip(n_cells, 1, n - 1))
+        s = 2.0 / (far[rank[m - 1]] + far[rank[m]])
+        x, y = cx + s * (x - cx), cy + s * (y - cy)
+        self.first = np.sort(rank[:m])          # the cells that are in view at the start
+        self.alive[:n] = True
+        self.x[:n], self.y[:n] = x, y
+        self.age[:n] = GROWTH_DUR * self.rng.uniform(1.0, 3.0, n)
+        self.roamx[:n], self.roamy[:n] = self.rng.standard_normal((2, n))
+        for i in range(n):
+            self._appearance(i)
+        _tessellate(self.phi[:n], self.org[:n], self.box[:n], x + self.pad, y + self.pad, r0, self.gny, self.gnx)
+
+        self.fill = np.ones(shape, np.float32)       # how far the cytoplasm has spread towards the edge
+        self.mature = np.ones(shape, np.float32)     # age of the junctions
+        self.open = False          # bare plastic anywhere in the world
+        self.healing = False       # some cells still carry traces of the wound
+        self.version = 0
+        self.division_rate = DIVISION_RATE
+        self.death_rate = 0.0
+        self.roam = 1.0
+        self.ring = 0.0            # share of closure by a contractile ring around a small wound
+        self.bare = 0.0
+        self.born: list[tuple[int, int]] = []      # (mother, daughter) since last collected
+
+        ids = self._ids()
+        self._recount(ids)
+        self._measure(ids)
+        area = self.area[ids]
+        # Preferred sizes follow the space that each cell has, but not entirely
+        rest = np.sqrt(area / math.pi) * np.exp(self.rng.normal(0.0, 0.06, n))
+        self.r0[ids] = rest * math.sqrt(CROWDING * area.sum() / (math.pi * (rest ** 2).sum()))
+        for _ in range(14):
+            self._move(ids, 1.0, np.zeros((self.cap, 2)))
+        self.x[ids], self.y[ids] = self._target(ids)
+        self.vx[:] = self.vy[:] = 0.0
+        self.ext[ids] = self.outlines(ids)
+
+    def _pack(self, n: int) -> tuple[np.ndarray, np.ndarray]:
+        """Evenly but irregularly spaced points (best candidate sampling)."""
         lo = -self.pad
         hi = np.array([self.width + self.pad, self.height + self.pad])
-        for k in range(n):                          # even but irregular packing
-            c = self.rng.uniform(lo, hi, (12, 2))
+        pts = np.empty((n, 2))
+        for k in range(n):
+            c = self.rng.uniform(lo, hi, (8, 2))
             if k:
                 d = ((c[:, None] - pts[None, :k]) ** 2).sum(-1).min(1)
                 pts[k] = c[int(np.argmax(d))]
             else:
                 pts[k] = c[0]
-        self.alive[:n] = True
-        self.x[:n], self.y[:n] = pts.T
-        # Sizes vary from cell to cell and between loose and dense patches
-        self.packing = DriftingNoise((9.0, 42.0), 90.0, seed + 77)      # visibility of borders, density
-        patch = self.packing.sample(1, self.x[:n], self.y[:n])
-        self.r0[:n] = self.r_mean * np.clip(np.exp(self.rng.normal(0.0, 0.15, n) - 0.10 * patch), 0.68, 1.45)
-        self.age[:n] = GROWTH_DUR
-        self.roamx[:n], self.roamy[:n] = self.rng.standard_normal((2, n))
-        for i in range(n):
-            self._appearance(i)
-        self._update_radii()
-        ids = np.flatnonzero(self.alive)
-        zero = np.zeros(n)
-        x, y = self.x[ids], self.y[ids]
-        none = np.full(n, -1)
-        for _ in range(25):
-            crawl(x, y, self.r[ids], zero.copy(), zero.copy(), zero.copy(), zero.copy(), zero, zero, 0.0,
-                  none, zero, none, zero, 0.0, 10.0, 10, zero.copy())
-        # Rescale slightly so that exactly ``n_cells`` lie inside the imaged world
-        cx, cy = 0.5 * self.width, 0.5 * self.height
-        far = np.sort(np.maximum(np.abs(x - cx) / cx, np.abs(y - cy) / cy))
-        m = int(np.clip(n_cells, 1, n - 1))
-        s = 2.0 / (far[m - 1] + far[m])
-        self.x[ids], self.y[ids] = cx + s * (x - cx), cy + s * (y - cy)
-        self.r0[ids] *= s
-        self._update_radii()
-
-        self.gnx = int(math.ceil((self.width + 2.0 * self.pad) / GRID)) + 1
-        self.gny = int(math.ceil((self.height + 2.0 * self.pad) / GRID)) + 1
-        self.phi = np.full((self.gny, self.gnx), FAR, np.float32)
-        self.mature = np.ones((self.gny, self.gnx), np.float32)
-        self.activity = DriftingNoise((6.5, 5.0, 8.0), 9.0, seed)    # protrusion, ruffle phase, wavy borders
-        self.ruffle_phase = 0.0
-        self.open = False          # bare plastic anywhere on the grid
-        self.healing = False       # junctions still maturing
-        self.version = 0
-        self.division_rate = DIVISION_RATE
-        self.death_rate = 0.0
-        self.filopodia = np.zeros((0, 7))      # foot x, y; direction x, y; length; age; strength
-        self.roam = 1.0
-        self.ring = 0.0            # share of closure by a contractile ring around a small wound
-        self.born: list[tuple[int, int]] = []      # (mother, daughter) since last collected
+        return pts[:, 0].copy(), pts[:, 1].copy()
 
     # ── Storage and appearance ──
+
+    def _ids(self) -> np.ndarray:
+        return np.flatnonzero(self.alive)
 
     def _grow(self, cap: int) -> None:
         def _pad(a):
@@ -592,18 +387,25 @@ class Sheet:
             self.nuc_axes = np.zeros((0, 2))
             self.nuc_off = np.zeros((0, 2))
             self.nucleoli = np.zeros((0, N_NUCL, 6))
-            self.granules = np.zeros((0, N_GRAN, 7))
-            self.tex_off = np.zeros((0, 2))
-            for name, shape in (("shape", (8,)), ("gran_walk", (N_GRAN, 5)), ("nucl_walk", (N_NUCL, 3)),
-                                ("nuc_drift", (2,)), ("nuc_spin", ()), ("nuc_form", (8,)), ("nuc_wave", (8,))):
+            self.look = np.zeros((0, 8))             # chance traits of a cell: density, granularity, ...
+            self.vesicles = np.zeros((0, N_VES, 6))
+            self.ext = np.zeros((0, N_DIR))
+            p = self.patch
+            self.phi = np.zeros((0, p, p), np.float32)
+            self.scratch = np.zeros((0, p, p), np.float32)
+            self.org = np.zeros((0, 2), np.int64)
+            self.box = np.zeros((0, 4), np.int64)
+            for name, shape in (("nucl_walk", (N_NUCL, 3)), ("nuc_drift", (2,)), ("nuc_spin", (1,)), ("nuc_form", (8,)),
+                                ("nuc_wave", (8,)), ("ves_walk", (N_VES, 3))):
                 setattr(self, name, np.zeros((0, *shape), np.float32))
+                setattr(self, name + "_v", np.zeros((0, *shape), np.float32))
             self._arrays = [k for k, v in vars(self).items() if isinstance(v, np.ndarray)]
         old = self.cap
         for name in self._arrays:
             setattr(self, name, _pad(getattr(self, name)))
-        for name in ("shape", "gran_walk", "nucl_walk", "nuc_drift", "nuc_spin", "nuc_form", "nuc_wave"):
-            a = getattr(self, name)
-            a[old:] = self.noise.standard_normal(a[old:].shape, dtype=np.float32)
+        for name in ("nucl_walk", "nuc_drift", "nuc_spin", "nuc_form", "nuc_wave", "ves_walk"):
+            for a in (getattr(self, name), getattr(self, name + "_v")):
+                a[old:] = self.noise.standard_normal(a[old:].shape, dtype=np.float32)
         np.clip(self.nuc_form, -1.7, 1.7, out=self.nuc_form)
         self.sister[old:] = self.ahead[old:] = -1
         self.mit[old:] = self.leave[old:] = -1.0
@@ -611,35 +413,34 @@ class Sheet:
         self.cap = cap
 
     def _appearance(self, i: int) -> None:
-        """Nucleus, nucleoli, granules and height of one cell, all relative to its size."""
+        """Nucleus, nucleoli and organelles of one cell."""
         rng = self.noise
         self.rot[i] = rng.uniform(0.0, math.pi)
         rx = rng.uniform(0.39, 0.50)
-        self.nuc_axes[i] = rx, rx * rng.uniform(0.66, 0.92)
-        self.nuc_off[i] = rng.uniform(-0.08, 0.08, 2)
+        self.nuc_axes[i] = rx, rx * rng.uniform(0.68, 0.92)
+        self.nuc_off[i] = rng.uniform(-0.10, 0.10, 2)
         self.nucleoli[i] = 0.0
         spots: list[tuple[float, float]] = []
-        for k in range(int(rng.choice([1, 2, 2, 3, 3, 4]))):
+        big = rng.uniform(0.8, 1.15)
+        for k in range(int(rng.choice([1, 1, 2, 2, 3, 4, 5], p=[0.13, 0.12, 0.2, 0.2, 0.2, 0.1, 0.05]))):
             for _ in range(20):
-                fx, fy = rng.uniform(-0.55, 0.55, 2)
-                if fx * fx + fy * fy < 0.34 and all(math.hypot(fx - a, fy - b) > 0.46 for a, b in spots):
+                fx, fy = rng.uniform(-0.62, 0.62, 2)
+                if fx * fx + fy * fy < 0.40 and all(math.hypot(fx - a, fy - b) > 0.36 for a, b in spots):
                     spots.append((fx, fy))
-                    self.nucleoli[i, k] = (fx, fy, rng.uniform(0.036, 0.072), rng.uniform(-0.9, 0.9),
-                                           rng.uniform(0.62, 1.0), rng.uniform(0.0, math.pi))
+                    size = big * (rng.uniform(0.055, 0.085) if k == 0 else rng.uniform(0.022, 0.062))
+                    self.nucleoli[i, k] = (fx, fy, size, rng.uniform(-1.0, 1.0), rng.uniform(0.55, 1.0), rng.uniform(0.0, math.pi))
                     break
-        g, m = self.granules[i], N_GRAN
-        rod = rng.random(m) < 0.4
-        busy = rng.uniform(0.35, 1.1)                       # some cells are much more granular
-        cap = rng.uniform(0.0, 2.0 * math.pi)               # organelles gather on one side of the nucleus
-        g[:, 0] = np.where(rng.random(m) < 0.5, rng.normal(cap, 0.9, m), rng.uniform(0.0, 2.0 * math.pi, m))
-        g[:, 1] = 0.36 + 0.46 * rng.beta(1.2, 2.8, m)       # fraction of the outline radius
-        dot = rng.uniform(0.28, 0.66, m)
-        g[:, 2] = np.where(rod, rng.uniform(0.9, 2.1, m), dot)
-        g[:, 3] = np.where(rod, rng.uniform(0.25, 0.40, m), dot)
-        g[:, 4] = busy * rng.uniform(0.3, 1.0, m)
-        g[:, 5] = rng.uniform(-1.0, 1.0, m)
-        g[:, 6] = g[:, 0] + rng.normal(0.0, 1.3, m)
-        self.tex_off[i] = rng.uniform(0.0, 1.0, 2)
+        self.look[i] = look = rng.uniform(0.0, 1.0, 8)
+        # Organelles gather on one side of the nucleus, where the Golgi apparatus sits
+        g, m, side = self.vesicles[i], N_VES, rng.uniform(0.0, 2.0 * math.pi)
+        g[:, 0] = np.where(rng.random(m) < 0.55, rng.normal(side, 0.8, m), rng.uniform(0.0, 2.0 * math.pi, m))
+        g[:, 1] = 0.30 + 0.62 * rng.beta(1.3, 2.4, m)
+        g[:, 2] = np.clip(rng.lognormal(math.log(0.50), 0.42, m), 0.22, 1.5)
+        g[:, 3] = rng.uniform(0.25, 1.0, m) * (0.35 + 0.9 * look[2])
+        g[:, 4] = rng.uniform(-1.0, 1.0, m)
+        droplets = rng.random() < 0.22                      # a few cells store refractile lipid droplets
+        g[:, 5] = (rng.random(m) < (0.45 if droplets else 0.05)).astype(float)
+        self.wobx[i], self.woby[i] = rng.integers(0, NOISE, 2)
 
     def _allocate(self) -> int:
         free = np.flatnonzero(~self.alive)
@@ -651,15 +452,15 @@ class Sheet:
             getattr(self, name)[i] = 0.0
         self.mit[i], self.leave[i], self.sister[i], self.since[i] = -1.0, -1.0, -1, 1e3
         self.ahead[i] = -1
-        self.roamx[i], self.roamy[i] = self.rng.standard_normal(2)
+        self.roamx[i], self.roamy[i], self.swayx[i], self.swayy[i] = self.rng.standard_normal(4)
+        self.phi[i] = 0.0
         self.alive[i] = True
         self._appearance(i)
         return i
 
     def kill(self, ids) -> None:
         self.alive[ids] = False
-        lost = np.isin(self.sister, ids)
-        self.sister[lost] = -1
+        self.sister[np.isin(self.sister, ids)] = -1
         self.ahead[np.isin(self.ahead, ids)] = -1
 
     # ── Derived quantities ──
@@ -674,101 +475,132 @@ class Sheet:
         """Separation of two sister cells: 0 one body .. 1 ordinary neighbours."""
         return smooth(self.since[ids] / (M_APART - M_SPLIT))
 
-    def _update_radii(self) -> None:
-        a = self.alive
-        size = 0.72 + 0.28 * smooth(self.age[a] / GROWTH_DUR)
-        flat = self.r0[a] * size * (1.0 + SPREAD_AREA * self.spread[a] + LEADER_AREA * self.leader[a])
-        m = self.rounding(a)
-        # A dividing body splits into two of ~0.8 x its radius
-        ball = ROUND_R * self.r0[a] * np.where(self.sister[a] >= 0, 1.0 - 0.21 * self.apart(a), 1.0)
-        gone = np.maximum(smooth(self.leave[a] / EXTRUDE_DUR), smooth(self.fresh[a]))
-        self.r[a] = ((1.0 - m) * flat + m * ball) * (1.0 - 0.9 * gone)
-
-    def bare_area(self) -> float:
-        """Area (px^2) of bare substrate inside the imaged world."""
-        if not self.open:
-            return 0.0
-        j, i = self._world_slices()
-        return float(np.clip(0.5 - self.phi[j, i] / GRID, 0.0, 1.0).sum()) * GRID * GRID
+    def signed(self) -> np.ndarray:
+        """Distance (px) to the free edge, > 0 below cells; exact near the edge, limited to +-9."""
+        s = np.clip(self.S, 1e-2, 1.0 - 1e-2)
+        return XI * np.log(s / (1.0 - s))
 
     def _world_slices(self):
         k = int(round(self.pad / GRID))
         return slice(k, k + int(self.height / GRID)), slice(k, k + int(self.width / GRID))
 
-    def _box(self, margin: float) -> np.ndarray:
-        """Index range (i0, i1, j0, j1) of all nodes closer than ``margin`` to the free edge."""
-        near = self.phi < margin
-        cols, rows = np.flatnonzero(near.any(0)), np.flatnonzero(near.any(1))
-        if len(cols) == 0:
-            return np.zeros(4, np.int64)
-        return np.array([cols[0], cols[-1] + 1, rows[0], rows[-1] + 1], np.int64)
+    def _bare_area(self) -> float:
+        s = self.S[self._world_slices()]
+        s = s[s < 0.62]
+        if len(s) == 0:
+            return 0.0
+        s = np.clip(s, 1e-3, None)
+        return float(np.clip(0.5 - XI / GRID * np.log(s / (1.0 - s)), 0.0, 1.0).sum()) * GRID * GRID
 
-    def outlines(self, ids: np.ndarray) -> np.ndarray:
+    def bare_area(self) -> float:
+        """Area (px^2) of bare substrate inside the imaged world."""
+        return self.bare
+
+    def outlines(self, ids) -> np.ndarray:
         """Distance from each cell centre to its border in ``N_DIR`` directions."""
-        live = np.flatnonzero(self.alive)
-        where = np.searchsorted(live, ids)
-        x, y, r = self.x[live], self.y[live], self.r[live]
-        m = self.rounding(live)
+        ids = np.asarray(ids)
         out = np.empty((len(ids), N_DIR))
-        cell_extents(where, x, y, r, r, r + 45.0 * self.size, np.zeros(len(live)), m, out)
-        out = np.where(m[where, None] > 0.0, np.minimum(out, r[where, None] / np.maximum(m[where, None], 0.4)), out)
-        if self.open:
-            clip_to_front(out, self.x[ids], self.y[ids], self.phi, -self.pad, -self.pad, GRID)
+        _outlines(self.phi, self.org, ids, self.x[ids] + self.pad, self.y[ids] + self.pad, out)
         return out
 
-    def territory_offset(self, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Vector from each cell centre to the centroid of the area the cell covers."""
-        return centroid(self.outlines(ids))
+    def inside(self, ids, angle, share) -> tuple[np.ndarray, np.ndarray]:
+        """Points at ``share`` of the way from the centre of each cell to its border."""
+        u = (angle % (2.0 * math.pi)) * (N_DIR / (2.0 * math.pi))
+        k = np.floor(u).astype(np.int64) % N_DIR
+        f = u - np.floor(u)
+        rows = np.arange(len(ids))[:, None]
+        ext = self.ext[ids]
+        r = share * (ext[rows, k] * (1.0 - f) + ext[rows, (k + 1) % N_DIR] * f)
+        return self.x[ids][:, None] + r * np.cos(angle), self.y[ids][:, None] + r * np.sin(angle)
 
-    # ── Wounding ──
+    def pole_offset(self, ids) -> np.ndarray:
+        """Vector from the body of a dividing cell to the middle of the round daughter it becomes."""
+        out = np.zeros((len(ids), 2))
+        m = self.rounding(ids)
+        k = np.flatnonzero((self.sister[ids] >= 0) & (m > 0.0))
+        if len(k):
+            i = ids[k]
+            j = self.sister[i]
+            gap = np.where(i < j, -1.0, 1.0) * SISTER_GAP * ROUND_R * self.r0[i] * self.apart(i)
+            for a, (pos, turn) in enumerate(((self.x, np.cos), (self.y, np.sin))):
+                out[k, a] = m[k] * (0.5 * (pos[j] - pos[i]) + gap * turn(self.axis[i]))
+        return out
 
-    def wound(self, dead: np.ndarray, cut: np.ndarray | None) -> None:
-        """Remove the cells ``dead`` (mask over slots) and everything below ``cut``.
+    def coverage_at(self, x, y) -> np.ndarray:
+        i = np.clip(np.rint((np.asarray(x) + self.pad) / GRID).astype(int), 0, self.gnx - 1)
+        j = np.clip(np.rint((np.asarray(y) + self.pad) / GRID).astype(int), 0, self.gny - 1)
+        return self.S[j, i]
 
-        ``cut`` is a boolean world map of destroyed area, or ``None`` if cells were torn
-        out whole, as by a pipette tip.
-        """
-        live = np.flatnonzero(self.alive)
-        phi = self.phi
-        if dead[live].any():
-            hit = np.flatnonzero(dead & self.alive)
-            m = FAR + 2.0 * self.r_mean
-            i0, i1 = np.clip(((self.x[hit].min() - m + self.pad) / GRID, (self.x[hit].max() + m + self.pad) / GRID), 0, self.gnx).astype(int)
-            j0, j1 = np.clip(((self.y[hit].min() - m + self.pad) / GRID, (self.y[hit].max() + m + self.pad) / GRID), 0, self.gny).astype(int)
-            near = live[(np.abs(self.x[live] - 0.5 * (self.x[hit].min() + self.x[hit].max())) < 0.5 * np.ptp(self.x[hit]) + 2.0 * m)
-                        & (np.abs(self.y[live] - 0.5 * (self.y[hit].min() + self.y[hit].max())) < 0.5 * np.ptp(self.y[hit]) + 2.0 * m)]
-            part = phi[j0:j1, i0:i1]
-            np.minimum(part, _territory(i0 * GRID - self.pad, j0 * GRID - self.pad, GRID, j1 - j0, i1 - i0,
-                                        self.x[near], self.y[near], self.r[near], dead[near]), out=part)
-        if cut is not None:
-            # A cut that reaches the rim of the world continues beyond it
-            k = int(math.ceil(self.pad))
-            wide = np.pad(cut, k, mode="edge").astype(np.uint8)
-            sd = cv2.distanceTransform(1 - wide, cv2.DIST_L2, 5) - cv2.distanceTransform(wide, cv2.DIST_L2, 5)
-            xs = np.clip(np.arange(self.gnx) * GRID - self.pad + k, 0, wide.shape[1] - 1).astype(int)
-            ys = np.clip(np.arange(self.gny) * GRID - self.pad + k, 0, wide.shape[0] - 1).astype(int)
-            np.minimum(phi, sd[np.ix_(ys, xs)].astype(np.float32), out=phi)
-        self.kill(np.flatnonzero(dead & self.alive))
-        self.open = self.healing = True
-        # Torn membranes round off at once and leave an uneven margin
-        # In places the sheet rips along a clean line, elsewhere cell by cell
-        tear = self.activity.view(-self.pad, -self.pad, 1.0 / GRID, self.gny, self.gnx)[2]
-        rip = self.packing.view(-self.pad, -self.pad, 1.0 / GRID, self.gny, self.gnx)[1]
-        clean = np.clip(0.5 + 0.9 * rip, 0.0, 1.0)
-        phi[:] = (1.0 - clean) * cv2.GaussianBlur(phi, (0, 0), 0.6 * TORN / GRID) + clean * cv2.GaussianBlur(phi, (0, 0), 2.2 * TORN / GRID)
-        phi += np.float32(TEAR) * tear * np.exp(-np.abs(phi) * np.float32(1.0 / 12.0))
-        redistance(phi, np.array([0, self.gnx, 0, self.gny], np.int64), GRID)
-        live = np.flatnonzero(self.alive)
-        i = np.clip(np.rint((self.x[live] + self.pad) / GRID).astype(int), 0, self.gnx - 1)
-        j = np.clip(np.rint((self.y[live] + self.pad) / GRID).astype(int), 0, self.gny - 1)
-        near = phi[j, i] < 1.5 * self.r[live]
-        hit = live[near]
-        self.shock[hit] = np.maximum(self.shock[hit], self.rng.uniform(0.75, 1.3, len(hit)))
-        if cut is None:         # a pipette tip also folds over some stretches of the sheet
-            y = self.y[hit] + 97.0 * (self.x[hit] > np.median(self.x[live]))
-            over = 1.5 * (self.packing.sample(1, 1.7 * y, 0.0 * y + 31.0) - 0.25) * self.rng.uniform(0.7, 1.2, len(hit))
-            self.fold[hit] = np.clip(over, 0.0, 1.6)
-        self.version += 1
+    # ── Bodies ──
+
+    def _recount(self, ids) -> None:
+        """Rebuild the coverage and the areas from the cell shapes."""
+        self.S[:] = self._rim
+        bd.cover(self.phi, self.org, self.box, ids, self.S)
+        self.area[ids] = [max(self._patch_area(c), 1.0) for c in ids]
+
+    def _measure(self, ids) -> np.ndarray:
+        out = np.zeros((self.cap, 8))
+        bd.measure(self.phi, self.org, self.box, ids, self.S, out)
+        self.xx[ids], self.xy[ids], self.yy[ids] = out[ids, 2:5].T
+        self.r[ids] = np.sqrt(self.area[ids] / math.pi)
+        self._measured = out
+        return out
+
+    def _patch_area(self, c: int) -> float:
+        return float(self.phi[c].sum()) * GRID * GRID
+
+    def _target(self, ids) -> tuple[np.ndarray, np.ndarray]:
+        """Where the cell body belongs: the middle of the area it covers."""
+        return self._measured[ids, 0] - self.pad, self._measured[ids, 1] - self.pad
+
+    def _preferred_area(self, ids) -> np.ndarray:
+        size = 0.55 + 0.45 * smooth(self.age[ids] / GROWTH_DUR)
+        m = self.rounding(ids)
+        full = math.pi * self.r0[ids] ** 2
+        flat = full * size * (1.0 + SPREAD_AREA * self.spread[ids] + LEADER_AREA * self.leader[ids]
+                              - RECOIL * np.minimum(self.shock[ids], 1.0) * self.edge[ids])
+        ball = full * ROUND_R ** 2 * np.where(self.sister[ids] >= 0, 0.5 + 0.14 * self.apart(ids), 1.0)
+        gone = smooth(self.leave[ids] / EXTRUDE_DUR)
+        return ((1.0 - m) * flat + m * ball) * (1.0 - 0.93 * gone)
+
+    def _move(self, ids, dt: float, crawl: np.ndarray, speed: float = 1.0) -> None:
+        """Let all borders follow the forces on them for ``dt``."""
+        par = np.zeros((self.cap, bd.N_PAR), np.float32)
+        m = self.rounding(ids)
+        par[ids, bd.CX], par[ids, bd.CY] = self.x[ids] + self.pad, self.y[ids] + self.pad
+        par[ids, bd.UX], par[ids, bd.UY] = crawl[ids, 0], crawl[ids, 1]
+        # The nucleus is the stiffest part of the cell
+        c, s = np.cos(self.rot[ids]), np.sin(self.rot[ids])
+        a, b = ((1.32 * self.nuc_axes[ids, k] * self.r0[ids]) ** -2.0 for k in (0, 1))
+        par[ids, bd.SHAPE_XX] = a * c * c + b * s * s
+        par[ids, bd.SHAPE_XY] = (a - b) * c * s
+        par[ids, bd.SHAPE_YY] = a * s * s + b * c * c
+        par[ids, bd.CORE] = 5.0 * (1.0 - m) * (1.0 - smooth(self.leave[ids] / 20.0)) * smooth(self.age[ids] / 30.0)
+        ball = ROUND_R * self.r0[ids] * np.where(self.sister[ids] >= 0, 1.0 - 0.20 * self.apart(ids), 1.0)
+        par[ids, bd.BALL], par[ids, bd.RADIUS] = m, ball
+        # Sisters are pushed apart along the spindle axis
+        gap = self.pole_offset(ids)
+        par[ids, bd.CX] += gap[:, 0]
+        par[ids, bd.CY] += gap[:, 1]
+        par[ids, bd.RUFFLED] = self.edge[ids] * (1.0 - m)
+        shock = np.minimum(self.shock[ids], 1.0)
+        par[ids, bd.REACH] = self.r[ids] * 1.04 + self.lam[ids]
+        par[ids, bd.PUSH] = PROTRUSION * speed * (1.0 - 1.5 * shock) * (1.0 + 0.6 * self.leader[ids])
+        par[ids, bd.WOBBLE] = WOBBLE * (1.0 - 0.75 * m) * min(1.0, 0.4 + 0.6 * speed)
+        par[ids, bd.SPAN] = self.r[ids] * 1.30 + self.lam[ids]
+        par[ids, bd.OFF_X], par[ids, bd.OFF_Y] = self.wobx[ids], self.woby[ids]
+        area0 = np.ones(self.cap)
+        area0[ids] = self._preferred_area(ids)
+        rim = ids[self.edge[ids] > 0.3]
+        cable = 1.0 - 0.9 * float(np.minimum(self.shock[rim], 1.0).mean()) if len(rim) else 1.0
+        cable *= CABLE * (1.0 + RING_CABLE * self.ring) * min(1.0, 0.25 + 0.75 * speed)
+        n_sub = max(1, math.ceil(dt / SUB_STEP))
+        wob, act = (np.concatenate([a, a[:, : self.patch]], axis=1) for a in (self.wobble.now[0], ACTIVITY * self.activity.now[0]))
+        bd.advance(self.phi, self.org, self.box, ids, par, area0, self.area, self.S, self._rim, wob, act, STIFFNESS, cable, dt, n_sub, self.scratch, *self._work)
+        bd.recentre(self.phi, self.org, self.box, ids, np.empty((self.patch, self.patch), np.float32))
+        self.strain[ids] = self.area[ids] / area0[ids]
+        self._measure(ids)
 
     # ── Dynamics ──
 
@@ -776,149 +608,139 @@ class Sheet:
         """Advance everything by ``dt``.
 
         ``speed`` scales motility (1 = default migration speed without drugs), ``field`` is
-        an additional drift from galvanotaxis.  ``coarse`` is the largest internal time step;
-        long unobserved periods can use more than 1 once the sheet has closed.
+        an additional drift from galvanotaxis, ``coarse`` the largest internal time step.
         """
         while dt > 1e-9:
-            part = min(dt, coarse if not self.healing else min(coarse, 3.0))
+            part = min(dt, coarse)
             self._advance(part, max(float(speed), 0.0), field)
             dt -= part
         self.version += 1
 
     def _advance(self, dt: float, speed: float, field) -> None:
         self._fluctuate(dt)
-        self.activity.step(dt)
+        pace = min(1.6, 0.35 + 0.65 * speed)
+        for noise in (self.wobble, self.activity, self.texture, self.rough):
+            noise.step(dt * pace)
+        self.ruffle_phase += dt * pace / RUFFLE_TIME
         self.packing.step(dt)
-        self.fold *= math.exp(-dt / FOLD_TAU)
-        self.ruffle_phase += dt * min(1.6, 0.35 + 0.65 * speed)
         self._cycle(dt)
-        # Leaders recover first
-        self.shock *= np.exp(-dt / SHOCK_TAU * (0.4 + 0.6 * min(speed, 2.0)) * (1.0 + 1.5 * self.leader))
+        ids = self._ids()
+        out = self._measured
+        self._polarise(ids, out[ids, 5], out[ids, 6], out[ids, 7], dt, speed)
+        self._move(ids, dt, self._crawl(ids, dt, speed, field), speed)
 
-        live = np.flatnonzero(self.alive)
-        x, y = self.x[live], self.y[live]
-        n = len(live)
-        width = LAM_LEADER * self.size + 8.0
-        if self.open:
-            box = self._box(width)
-            tx, ty, arc = grip(self.phi, box, -self.pad, -self.pad, GRID, x, y, self.r[live], width)
-        else:
-            tx, ty, arc = np.zeros(n), np.zeros(n), np.zeros(n)
-        bare = float(np.count_nonzero(self.phi < 0.0)) * GRID * GRID if self.open else 0.0
-        self.ring = 1.0 - float(smooth(bare / (RING_CELLS * math.pi * self.r_mean ** 2)))
-        self._polarise(live, tx, ty, arc, dt, speed)
-        self._update_radii()
-        r = self.r[live]
+        # The body, with nucleus and organelles, is dragged after the borders (critically damped)
+        tx, ty = self._target(ids)
+        ex, ey = tx - self.x[ids], ty - self.y[ids]
+        far = np.maximum(np.hypot(ex, ey) / (FOLLOW_MAX * self.size), 1.0)
+        w = 1.0 / FOLLOW_TAU
+        e = math.exp(-w * dt)
+        for pos, vel, d in ((self.x, self.vx, ex / far), (self.y, self.vy, ey / far)):
+            u, v = -d, vel[ids]
+            k = (v + w * u) * dt
+            pos[ids] += (u + k) * e - u
+            vel[ids] = (v - w * k) * e
+        # Nuclei align with the long axis of their cell, slowly
+        long = 0.5 * np.arctan2(2.0 * self.xy[ids], self.xx[ids] - self.yy[ids])
+        lean = np.hypot(self.xx[ids] - self.yy[ids], 2.0 * self.xy[ids]) / (self.xx[ids] + self.yy[ids] + 1e-6)
+        turn = np.sin(2.0 * (long - self.rot[ids])) * np.clip(2.5 * lean, 0.0, 1.0) * (self.mit[ids] < 0.0)
+        self.rot[ids] += turn * (1.0 - math.exp(-dt / 25.0))
 
-        # A lamellipodium pulls once it covers a fair part of the cell's own area
-        pull = np.hypot(tx, ty) / (0.33 * math.pi * r * r)
-        lead = self.leader[live]
-        drive = CRAWL * speed * ((EDGE_PULL + RING_PULL * self.ring) * (1.0 - lead) + LEADER_PULL * lead) * np.tanh(pull) / np.maximum(np.hypot(tx, ty), 1e-9)
-        calm = (1.0 - self.rounding(live)) * (1.0 - np.minimum(self.shock[live], 1.0))
+        self.ext[ids] += (self.outlines(ids) - self.ext[ids]) * (1.0 - math.exp(-dt / OUTLINE_TAU))
+        self.bare = self._bare_area()
+        self.open = self.bare > 0.0
+        self.ring = 1.0 - float(smooth(self.bare / (RING_CELLS * math.pi * self.r_mean ** 2))) if self.open else 0.0
+        self._ripen(dt)
+        self._refill()
+
+    def _crawl(self, ids, dt: float, speed: float, field) -> np.ndarray:
+        """Velocity with which every body crawls."""
+        x, y = self.x[ids], self.y[ids]
+        calm = (1.0 - self.rounding(ids)) * (1.0 - np.minimum(self.shock[ids], 1.0))
+        flow = np.empty((len(ids), 2))
+        _neighbour_flow(x, y, self.r[ids], self.vx[ids], self.vy[ids], flow)
+        turn = 1.0 - math.exp(-dt / POL_TAU)
+        self.polx[ids] += turn * (flow[:, 0] - self.polx[ids])
+        self.poly[ids] += turn * (flow[:, 1] - self.poly[ids])
+        lead, edge = self.leader[ids], self.edge[ids] * self.spread[ids]
+        push = speed * (EDGE_CRAWL * edge * (1.0 - lead) + LEADER_CRAWL * lead)
+        norm = np.maximum(np.hypot(self.headx[ids], self.heady[ids]), 1e-6)
         roam = ROAM_SD * self.roam * min(speed, 1.5)
-        ax = calm * (drive * tx + roam * self.roamx[live] + field[0])
-        ay = calm * (drive * ty + roam * self.roamy[live] + field[1])
-
-        # Once a lamellipodium has met its neighbour, the body moves on into the covered area
-        late = np.flatnonzero((self.spread[live] > 0.05) & (self.mit[live] < 0.0)) if self.healing else []
-        if len(late):
-            cx, cy = self.territory_offset(live[late])
-            k = CENTRING * min(speed, 1.5) * calm[late] * (1.0 - self.edge[live[late]])
-            ax[late] += k * cx
-            ay[late] += k * cy
-
-        # Cells of a finger crawl after the one in front
-        tail = np.flatnonzero((self.ahead[live] >= 0) & (self.train[live] > 1e-3))
-        if len(tail):
-            i, j = live[tail], self.ahead[live[tail]]
+        ax = push * self.headx[ids] / norm + CONTACT_FOLLOWING * self.polx[ids] + roam * self.roamx[ids] + field[0]
+        ay = push * self.heady[ids] / norm + CONTACT_FOLLOWING * self.poly[ids] + roam * self.roamy[ids] + field[1]
+        tail = np.flatnonzero((self.ahead[ids] >= 0) & (self.train[ids] > 1e-3))
+        if len(tail):                   # cells of a finger crawl after the one in front
+            i, j = ids[tail], self.ahead[ids[tail]]
             dx, dy = self.x[j] - self.x[i], self.y[j] - self.y[i]
             d = np.hypot(dx, dy) + 1e-6
-            k = TRAIN_PULL * CRAWL * speed * self.train[i] * calm[tail] * np.clip(d / (self.r[i] + self.r[j]) - 0.35, 0.0, 1.0) / d
+            k = TRAIN_CRAWL * speed * self.train[i] * np.clip(d / (self.r[i] + self.r[j]) - 0.35, 0.0, 1.0) / d
             ax[tail] += k * dx
             ay[tail] += k * dy
+        out = np.zeros((self.cap, 2))
+        hold = 1.0 - math.exp(-dt / ADHESION_TAU)
+        for held, a, k in ((self.gripx, ax, 0), (self.gripy, ay, 1)):
+            held[ids] += hold * (calm * a - held[ids])
+            out[ids, k] = held[ids]
+        return out
 
-        # Traction is held by focal adhesions: it neither appears nor vanishes at once, also
-        # when the fronts meet and there is nothing left to pull on
-        turnover = 1.0 - math.exp(-dt / ADHESION_TAU)
-        for held, a in ((self.gripx, ax), (self.gripy, ay)):
-            held[live] += turnover * (a - held[live])
-            a[:] = held[live]
-
-        where = np.full(self.cap + 1, -1)
-        where[live] = np.arange(n)
-        vx, vy, px, py, crowd = (getattr(self, k)[live] for k in ("vx", "vy", "polx", "poly", "crowd"))
-        crawl(x, y, r, vx, vy, px, py, ax, ay, CRAWL * speed, where[self.sister[live]], self.apart(live),
-              where[self.ahead[live]], LOOSE * np.maximum(self.leader[live], 0.6 * self.train[live]), TOP_SPEED * max(speed, 1.0), dt, max(1, math.ceil(dt / 0.34)), crowd)
-        for k, v in (("x", x), ("y", y), ("vx", vx), ("vy", vy), ("polx", px), ("poly", py), ("crowd", crowd / r)):
-            getattr(self, k)[live] = v
-
-        if self.open:
-            self._move_edge(live, dt, speed)
-        self._feel(live, tx, ty, dt, speed)
-        if self.healing:
-            self._mature_junctions(dt)
-        for _ in range(max(1, min(int(3.0 * dt), 12))):
-            if not self._refill():
-                break
-
-    def _polarise(self, live, tx, ty, arc, dt: float, speed: float) -> None:
+    def _polarise(self, ids, tx, ty, arc, dt: float, speed: float) -> None:
         """Edge cells flatten and extend lamellipodia; some of them become leaders."""
+        self.shock[ids] *= np.exp(-dt / SHOCK_TAU * (0.4 + 0.6 * min(speed, 2.0)) * (1.0 + 1.5 * self.leader[ids]))
         dt *= 0.4 + 0.6 * min(speed, 2.0)       # drugs and motility also set how fast cells respond
 
         def _relax(a, goal, tau):
-            a[live] += (goal - a[live]) * (1.0 - np.exp(-dt / tau))
-        _relax(self.edge, np.clip(arc / (0.55 * self.r0[live] + 1e-6), 0.0, 1.0), 4.0)
-        edge = self.edge[live]
-        ready = 1.0 - smooth(self.shock[live] / 0.7)
-        # Heading: where the lamellipodium pulls, remembered for a while
+            a[ids] += (goal - a[ids]) * (1.0 - np.exp(-dt / tau))
+        _relax(self.edge, np.clip((arc - 3.0) / (0.5 * self.r0[ids] + 1e-6), 0.0, 1.0), 4.0)
+        edge = self.edge[ids]
+        ready = 1.0 - smooth(self.shock[ids] / 0.7)
         size = np.maximum(np.hypot(tx, ty), 1e-9)
         for a, t in ((self.headx, tx), (self.heady, ty)):
-            _relax(a, np.where(edge > 0.2, t / size, a[live]), 10.0)
+            _relax(a, np.where(edge > 0.2, t / size, a[ids]), 10.0)
 
-        goal = np.where(edge > 0.35, np.where(self.leader[live] > 0.0, 1.0, 0.0), 0.0)
+        goal = np.where((edge > 0.3) & (self.leader[ids] > 0.0) & self.open, 1.0, 0.0)
         if self.open:
-            chosen = live[goal > 0.0]
-            cand = live[(edge > 0.7) & (goal == 0.0) & (self.shock[live] < 0.85) & (self.mit[live] < 0.0)
-                        & (self.r0[live] > 0.95 * self.r_mean)]
+            chosen = ids[goal > 0.0]
+            cand = ids[(edge > 0.7) & (goal == 0.0) & (self.shock[ids] < 0.85) & (self.mit[ids] < 0.0)
+                       & (self.r0[ids] > 0.92 * self.r_mean) & (self.leave[ids] < 0.0)]
             for i in self.rng.permutation(cand):
                 if self.rng.random() >= LEADER_RATE * dt:
                     continue
                 same = chosen[self.headx[chosen] * self.headx[i] + self.heady[chosen] * self.heady[i] > 0.0]
                 if len(same) and np.hypot(self.x[same] - self.x[i], self.y[same] - self.y[i]).min() < LEADER_GAP * self.size:
                     continue
-                if not (self._room_ahead(i) and self._protrudes(i, live[edge > 0.5])):
+                if not (self._room_ahead(i) and self._protrudes(i, ids[edge > 0.5])):
                     continue
                 self.leader[i] = 1e-3
-                self._recruit(i, live)
+                self._recruit(i, ids)
                 chosen = np.append(chosen, i)
-            goal[np.isin(live, chosen)] = 1.0
+            ahead = np.array([self._room_ahead(i, 0.5) for i in chosen], bool)
+            goal[np.isin(ids, chosen[ahead])] = 1.0
+            goal[np.isin(ids, chosen[~ahead])] = 0.0
         _relax(self.leader, goal, LEADER_TAU)
-        self.leader[live[(goal == 0.0) & (self.leader[live] < 1e-2)]] = 0.0
+        self.leader[ids[(goal == 0.0) & (self.leader[ids] < 1e-2)]] = 0.0
 
         # A train lasts as long as its leader, then it dissolves from the tip backwards
-        tail = live[self.ahead[live] >= 0]
+        tail = ids[self.ahead[ids] >= 0]
         front = self.ahead[tail]
         led = (self.leader[front] > 0.0) | (self.ahead[front] >= 0)
-        self.train[live] += -self.train[live] * (1.0 - math.exp(-dt / LEADER_TAU))
+        self.train[ids] += -self.train[ids] * (1.0 - math.exp(-dt / LEADER_TAU))
         self.train[tail] += led * (1.0 - math.exp(-dt / LEADER_TAU))
         self.ahead[tail[~led & (self.train[tail] < 0.02)]] = -1
 
-        lead = self.leader[live]
-        flat = 1.0 - self.rounding(live)
+        lead = self.leader[ids]
+        flat = 1.0 - self.rounding(ids)
         _relax(self.spread, edge * ready * flat, SPREAD_TAU)
-        gain = self.spread[live] > self.thin[live]
-        self.thin[live] = np.where(gain, self.spread[live], self.thin[live])
-        _relax(self.thin, self.spread[live], THIN_TAU)
+        gain = self.spread[ids] > self.thin[ids]
+        self.thin[ids] = np.where(gain, self.spread[ids], self.thin[ids])
+        _relax(self.thin, self.spread[ids], THIN_TAU)
         reach = self.size * (LAM_EDGE + RING_LAM * self.ring + (LAM_LEADER - LAM_EDGE) * lead)
         _relax(self.lam, edge * ready * flat * reach, LAM_TAU * (1.0 - 0.45 * lead))
 
-    def _room_ahead(self, i: int) -> bool:
+    def _room_ahead(self, i: int, share: float = 1.0) -> bool:
         """Whether a wide stretch of bare substrate lies in front of edge cell ``i``."""
         h = math.hypot(self.headx[i], self.heady[i]) + 1e-9
-        d = self.r[i] + (LAM_EDGE + LEADER_ROOM) * self.size
-        k = int(np.clip((self.x[i] + d * self.headx[i] / h + self.pad) / GRID, 0, self.gnx - 1))
-        j = int(np.clip((self.y[i] + d * self.heady[i] / h + self.pad) / GRID, 0, self.gny - 1))
-        return bool(self.phi[j, k] < -0.4 * LEADER_ROOM * self.size)
+        d = self.r[i] + (LAM_EDGE + share * LEADER_ROOM * np.array([0.35, 0.7, 1.0])) * self.size
+        return bool((self.coverage_at(self.x[i] + d * self.headx[i] / h, self.y[i] + d * self.heady[i] / h) < 0.3).all())
 
     def _protrudes(self, i: int, rim: np.ndarray) -> bool:
         """Whether edge cell ``i`` is not behind the cells of the same front around it."""
@@ -942,167 +764,160 @@ class Sheet:
             self.ahead[live[k]] = i
             i = int(live[k])
 
-    def _move_edge(self, live, dt: float, speed: float) -> None:
-        before = self.phi.copy()
-        box = self._box(14.0)
-        shock = np.minimum(self.shock[live], 1.0)
-        # The actin cable assembles while the edge recovers; until then the wound gapes
-        rim = self.edge[live] > 0.3
-        cable = 1.0 - 0.9 * float(shock[rim].mean()) if rim.any() else 1.0
-        reach = self.r[live] * (1.02 - RECOIL * shock) + self.lam[live]
-        # Retraction of a wounded edge is contractile and fast; protrusion scales with motility
-        vp = V_PROTRUDE * speed * (0.35 + 0.65 * (1.0 - shock))
-        push_front(self.phi, box, -self.pad, -self.pad, GRID, self.x[live], self.y[live], reach, self.lam[live], vp,
-                   self.activity.now[0], ACTIVITY, cable * (1.0 + RING_CABLE * self.ring) * min(1.0, 0.25 + 0.75 * speed), dt,
-                   max(1, math.ceil(dt * max((1.0 + RING_CABLE) * CABLE_CONCAVE / (0.24 * GRID * GRID), 1.3 * V_PROTRUDE * speed / 0.9))))
-        # The outermost nodes have no neighbours of their own: they follow the next ones
-        for a in (self.phi, self.phi.T):
-            a[0], a[-1] = a[1], a[-2]
-        np.minimum(self.phi, FAR, out=self.phi)
-        if self.phi[box[2]:box[3], box[0]:box[1]].min() >= 0.0:
-            self.open = False
-            self.phi[self.phi < FAR] = np.maximum(self.phi[self.phi < FAR], 0.0)
-        wide = np.array([max(box[0] - 30, 0), min(box[1] + 30, self.gnx), max(box[2] - 30, 0), min(box[3] + 30, self.gny)])
-        redistance(self.phi, wide, GRID)
-        # Where two fronts have merged, the thin zone thickens at a limited rate
-        rate = max(1.8, 1.5 * V_PROTRUDE * speed)
-        np.minimum(self.phi, np.maximum(before + rate * dt, -FAR), out=self.phi)
-        if not self.open and self.phi.min() < 0.0:
-            np.maximum(self.phi, 0.01, out=self.phi)
-
-    def _feel(self, live, tx, ty, dt: float, speed: float) -> None:
-        """Filopodia: thin spikes that shoot out of the lamellipodium, stick, and shrink back."""
-        f = self.filopodia
-        if len(f):
-            f[:, 5] += dt
-            self.filopodia = f = f[f[:, 5] < FILO_LIFE]
-        if not self.open:
+    def _ripen(self, dt: float) -> None:
+        """Cytoplasm flows into new lamellae; junctions mature where cells stay in contact."""
+        if self.bare > 0.0:
+            self.healing = True
+        if not self.healing:
             return
-        eager = self.spread[live] * (0.6 + self.leader[live]) * (np.hypot(tx, ty) > 0.0)
-        new = []
-        for k in np.flatnonzero(self.noise.random(len(live)) < FILO_RATE * dt * speed * eager):
-            a = math.atan2(ty[k], tx[k]) + self.noise.normal(0.0, 0.55)
-            c, s = math.cos(a), math.sin(a)
-            x, y = self.x[live[k]], self.y[live[k]]
-            for _ in range(40):                 # walk outwards to the edge
-                i, j = int((x + self.pad) / GRID + 0.5), int((y + self.pad) / GRID + 0.5)
-                if not (0 <= i < self.gnx and 0 <= j < self.gny):
-                    break
-                p = float(self.phi[j, i])
-                if p < 2.5:
-                    a += self.noise.normal(0.0, 0.25)
-                    new.append((x, y, math.cos(a), math.sin(a), self.size * self.noise.uniform(6.0, 15.0), 0.0,
-                                self.noise.uniform(0.5, 1.0)))
-                    break
-                x, y = x + max(p - 1.5, 1.0) * c, y + max(p - 1.5, 1.0) * s
-        if new:
-            self.filopodia = np.vstack([f, new])
-
-    def filopodia_rods(self) -> np.ndarray:
-        """Rows ``x0, y0, x1, y1, strength`` of the momentary filopodia."""
-        f = self.filopodia
-        t = f[:, 5]
-        out = smooth(t / FILO_GROW) * (1.0 - smooth((t - 0.5 * FILO_LIFE) / (0.5 * FILO_LIFE)))
-        return np.column_stack([f[:, 0], f[:, 1], f[:, 0] + f[:, 2] * f[:, 4] * out, f[:, 1] + f[:, 3] * f[:, 4] * out,
-                                f[:, 6] * np.minimum(1.0, 3.0 * out)])
-
-    def _mature_junctions(self, dt: float) -> None:
-        """E-cadherin accumulates where cells stay in contact and is lost at the free edge."""
-        if not self.open and self.phi.min() < FAR - 1.0:
-            np.minimum(self.phi + 1.8 * dt, FAR, out=self.phi)
-        ripen(self.phi, self.mature, 1.0 - math.exp(-dt / JUNCTION_TAU), 1.0 - math.exp(-dt / JUNCTION_LOSS))
-        if not self.open and self.mature.min() > 0.995 and self.phi.min() >= FAR - 1.0:
-            self.mature[:] = 1.0
+        S = np.minimum(self.S, 1.0)
+        near = cv2.GaussianBlur(S, (0, 0), 7.0 * self.size / GRID)
+        a = 1.0 - math.exp(-dt / FILL_TAU)
+        # Retraction takes the cytoplasm along at once, spreading does not
+        self.fill += np.where(near > self.fill, np.float32(a), np.float32(1.0 - (1.0 - a) ** 3)) * (near - self.fill)
+        goal = np.clip((near - 0.80) / 0.16, 0.0, 1.0)
+        up, down = 1.0 - math.exp(-dt / JUNCTION_TAU), 1.0 - math.exp(-dt / JUNCTION_LOSS)
+        self.mature += np.where(goal > self.mature, np.float32(up), np.float32(down)) * (goal - self.mature)
+        if self.bare == 0.0 and self.mature.min() > 0.995 and self.fill.min() > 0.99:
             self.healing = False
 
     def _fluctuate(self, dt: float) -> None:
-        """Confined random walks of outlines, nuclei and organelles; persistent motility."""
+        """Confined random walks of nuclei and organelles, persistent motility; all with inertia."""
         rng = self.noise
-        _diffuse(self.shape, SHAPE_TAU, dt, rng)
-        _diffuse(self.gran_walk, (2.5, 2.5, 110.0, 110.0, 70.0), dt, rng)
-        _diffuse(self.nucl_walk, (45.0, 45.0, 80.0), dt, rng)
-        _diffuse(self.nuc_drift, DRIFT_TAU, dt, rng)
-        _diffuse(self.nuc_wave, 0.7 * SHAPE_TAU, dt, rng)
-        _diffuse(self.nuc_spin, SPIN_TAU, dt, rng)
-        self.rot += SPIN_SD * self.nuc_spin * dt
+        _sway(self.nucl_walk, self.nucl_walk_v, (45.0, 45.0, 80.0), dt, rng)
+        _sway(self.nuc_drift, self.nuc_drift_v, DRIFT_TAU, dt, rng)
+        _sway(self.nuc_wave, self.nuc_wave_v, np.repeat([50.0, 35.0, 24.0, 18.0], 2), dt, rng)
+        _sway(self.ves_walk, self.ves_walk_v, (26.0, 22.0, 18.0), dt, rng)
+        _sway(self.nuc_spin, self.nuc_spin_v, SPIN_TAU, dt, rng)
+        self.rot += SPIN_SD * self.nuc_spin[:, 0] * dt
         a = math.exp(-dt / ROAM_TAU)
         for v in (self.roamx, self.roamy):
             v *= a
             v += math.sqrt(1.0 - a * a) * self.rng.standard_normal(self.cap)
 
+    # ── Cell cycle ──
+
     def _cycle(self, dt: float) -> None:
-        """Rare divisions of cells that are not crowded, by rounding and splitting."""
+        """Divisions of cells that have room, by rounding and splitting; extrusion of squeezed cells."""
         a = self.alive
         self.since[a] += dt
-        self.fresh[a] = np.maximum(self.fresh[a] - dt / GROW_IN, 0.0)
         self.age[a & (self.mit < 0.0)] += dt
         busy = a & (self.mit >= 0.0)
         split = busy & (self.mit < M_SPLIT) & (self.mit + dt >= M_SPLIT)
         self.mit[busy] += dt
-        done = busy & (self.mit >= M_FLAT)
-        self.mit[done] = -1.0
+        self.mit[busy & (self.mit >= M_FLAT)] = -1.0
         for i in np.flatnonzero(split):
-            self._split(int(i))
-        # Squeezed cells are extruded: they let go, shrink and lift off
+            self._split(int(i), self.axis[i])
+        a = self.alive
         going = a & (self.leave >= 0.0)
         self.leave[going] += dt
         self.kill(np.flatnonzero(going & (self.leave >= EXTRUDE_DUR)))
-        tight = a & (self.leave < 0.0) & (self.mit < 0.0) & (self.edge < 0.05)
-        excess = np.clip((self.crowd - CROWDED) / CROWDED, 0.0, 3.0)
+        a = self.alive
+        calm = a & (self.leave < 0.0) & (self.mit < 0.0) & (self.strain > 0.0)
+        tight = calm & (self.edge < 0.05)
+        excess = np.clip((TIGHT - self.strain) / 0.1, 0.0, 3.0)
         self.leave[tight & (self.rng.random(self.cap) < dt * (EXTRUDE_RATE * excess + self.death_rate))] = 0.0
-        ok = a & (self.leave < 0.0) & (self.mit < 0.0) & (self.age >= GROWTH_DUR) & (self.leader == 0.0) & (self.shock < 0.2)
-        room = np.clip((CRAMPED - self.crowd) / (CRAMPED - ROOMY), 0.0, 1.0)
+        ok = calm & (self.leave < 0.0) & (self.age >= GROWTH_DUR) & (self.leader == 0.0) & (self.shock < 0.2)
+        room = np.clip((self.strain - GOOD_AREA) / 0.12, 0.0, 1.3)
         go = ok & (self.rng.random(self.cap) < self.division_rate * dt * room * (1.0 + REGROW * self.thin))
-        self.mit[go] = 0.0
-        self.axis[go] = self.rng.uniform(0.0, math.pi, int(go.sum()))
+        self.start_mitosis(np.flatnonzero(go))
         # The spindle aligns the condensing nucleus with the future division plane
         m = a & (self.mit >= 0.0) & (self.mit < M_SPLIT)
         turn = (self.axis[m] + 0.5 * math.pi - self.rot[m] + 0.5 * math.pi) % math.pi - 0.5 * math.pi
         self.rot[m] += turn * (1.0 - math.exp(-dt / 4.0))
 
-    def _split(self, i: int) -> None:
-        """Replace a metaphase cell by two sisters that still occupy the same place."""
+    def start_mitosis(self, ids) -> None:
+        """Cells round up and divide along their long axis, more or less (Hertwig's rule)."""
+        self.mit[ids] = 0.0
+        long = 0.5 * np.arctan2(2.0 * self.xy[ids], self.xx[ids] - self.yy[ids])
+        self.axis[ids] = long + self.rng.normal(0.0, 0.35, len(ids))
+
+    def _split(self, i: int, axis: float) -> int:
+        """Replace a cell by two sisters that together still cover exactly the same area."""
         j = self._allocate()
         for name in self._SCALARS:
+            if name not in ("wobx", "woby"):
+                getattr(self, name)[j] = getattr(self, name)[i]
+        for name in ("nuc_form", "nuc_wave", "nuc_drift", "nuc_spin"):
+            for n in (name, name + "_v"):
+                getattr(self, n)[j] = getattr(self, n)[i]
+        for name in ("nuc_axes", "nuc_off", "look", "ext", "vesicles", "ves_walk", "ves_walk_v"):
             getattr(self, name)[j] = getattr(self, name)[i]
-        self.shape[j] = self.shape[i]
-        self.nuc_form[j], self.nuc_axes[j], self.nuc_off[j] = self.nuc_form[i], self.nuc_axes[i], self.nuc_off[i]
-        self.nuc_drift[j], self.nuc_wave[j] = self.nuc_drift[i], self.nuc_wave[i]
-        self.tex_off[j] = self.tex_off[i]
-        c, s = math.cos(self.axis[i]), math.sin(self.axis[i])
-        for k, sgn in ((i, -0.05), (j, 0.05)):
-            self.x[k] += sgn * c
-            self.y[k] += sgn * s
-            self.age[k] = self.since[k] = 0.0
-        self.r0[j] = self.r_mean * float(np.clip(math.exp(self.rng.normal(0.0, 0.1)), 0.78, 1.25))
-        self.r0[j] = 0.5 * (self.r0[j] + self.r0[i])
+        self.org[j], self.box[j] = self.org[i], self.box[i]
+        c, s = math.cos(axis), math.sin(axis)
+        k = np.arange(self.patch) * GRID
+        cx, cy = self._measured[i, 0], self._measured[i, 1]
+        along = (k[None, :] + self.org[i, 0] * GRID - cx) * c + (k[:, None] + self.org[i, 1] * GRID - cy) * s
+        part = (1.0 / (1.0 + np.exp(np.clip(along / XI, -30.0, 30.0)))).astype(np.float32)
+        lo, hi = (i, j) if i < j else (j, i)          # the sister with the lower index sits at the lower end
+        whole = self.phi[i].copy()
+        self.phi[lo], self.phi[hi] = whole * part, whole * (1.0 - part)
+        for n in (i, j):
+            self.age[n] = self.since[n] = 0.0
+            self.area[n] = self._patch_area(n)
+        self.r0[j] = 0.5 * (self.r_mean * float(np.clip(math.exp(self.rng.normal(0.0, 0.12)), 0.76, 1.3)) + self.r0[i])
         self.sister[i], self.sister[j] = j, i
-        self.born.append((i, j))
+        self._measure(np.array([i, j]))
+        return j
 
-    def _refill(self) -> bool:
-        """Keep the reservoir outside the field of view confluent; True if a cell was added."""
-        out = self.alive & (
-            (self.x < -self.pad - 6.0) | (self.x > self.width + self.pad + 6.0)
-            | (self.y < -self.pad - 6.0) | (self.y > self.height + self.pad + 6.0))
-        if out.any():
-            self.kill(np.flatnonzero(out))
-        far = self.pad - 0.9 * self.r_mean
-        p = self.rng.uniform((-self.pad, -self.pad), (self.width + self.pad, self.height + self.pad), (60, 2))
-        beyond = np.maximum(np.maximum(-p[:, 0], p[:, 0] - self.width), np.maximum(-p[:, 1], p[:, 1] - self.height))
-        p = p[beyond > far]
-        if len(p) == 0:
-            return False
-        live = np.flatnonzero(self.alive)
-        d = np.hypot(p[:, :1] - self.x[live], p[:, 1:] - self.y[live]).min(1)
-        i = np.clip(((p[:, 0] + self.pad) / GRID).astype(int), 0, self.gnx - 1)
-        j = np.clip(((p[:, 1] + self.pad) / GRID).astype(int), 0, self.gny - 1)
-        d[self.phi[j, i] < 0.8 * self.r_mean] = 0.0
-        k = int(np.argmax(d))
-        if d[k] < 1.40 * self.r_mean:
-            return False
-        c = self._allocate()
-        self.x[c], self.y[c] = p[k]
-        self.r[c] = 0.07 * self.r0[c]
-        self.fresh[c] = 1.0                     # makes room for itself little by little
-        self.r0[c] = self.r_mean * float(np.clip(math.exp(self.rng.normal(0.0, 0.11)), 0.78, 1.25))
-        return True
+    def _refill(self) -> None:
+        """Stretched cells of the reservoir outside the field of view split in two, unseen."""
+        ids = self._ids()
+        b = self.box[ids]
+        x0, x1 = ((self.org[ids, 0] + b[:, k]) * GRID - self.pad for k in (0, 1))
+        y0, y1 = ((self.org[ids, 1] + b[:, k]) * GRID - self.pad for k in (2, 3))
+        hidden = (x1 < -4.0) | (x0 > self.width + 4.0) | (y1 < -4.0) | (y0 > self.height + 4.0)
+        for i in ids[hidden & (self.strain[ids] > 1.45) & (self.mit[ids] < 0.0)][:4]:
+            j = self._split(int(i), 0.5 * math.atan2(2.0 * self.xy[i], self.xx[i] - self.yy[i]))
+            self.sister[i] = self.sister[j] = -1
+            for n in (i, j):
+                self.mit[n], self.age[n], self.since[n] = -1.0, 2.0 * GROWTH_DUR, 1e3
+                self.x[n], self.y[n] = self._measured[n, 0] - self.pad, self._measured[n, 1] - self.pad
+                self._appearance(int(n))
+        gone = ids[(self.area[ids] < 0.04 * math.pi * self.r_mean ** 2) & (self.leave[ids] < 0.0)]
+        self.kill(gone)
+
+    # ── Wounding ──
+
+    def wound(self, dead: np.ndarray, cut: np.ndarray | None) -> None:
+        """Remove the cells ``dead`` (mask over slots) and everything below ``cut``.
+
+        ``cut`` is a boolean world map of destroyed area, or ``None`` if cells were torn
+        out whole, as by a pipette tip.
+        """
+        self.kill(np.flatnonzero(dead & self.alive))
+        ids = self._ids()
+        if cut is not None:
+            # A cut that reaches the rim of the world continues beyond it
+            k = int(math.ceil(self.pad))
+            wide = np.pad(cut, k, mode="edge").astype(np.uint8)
+            sd = cv2.distanceTransform(1 - wide, cv2.DIST_L2, 5) - cv2.distanceTransform(wide, cv2.DIST_L2, 5)
+            xs = np.clip(np.arange(self.gnx) * GRID - self.pad + k, 0, wide.shape[1] - 1).astype(int)
+            ys = np.clip(np.arange(self.gny) * GRID - self.pad + k, 0, wide.shape[0] - 1).astype(int)
+            keep = (1.0 / (1.0 + np.exp(np.clip(-sd[np.ix_(ys, xs)] / XI, -30.0, 30.0)))).astype(np.float32)
+            for c in ids:
+                a0, a1, b0, b1 = self.box[c]
+                i0, j0 = self.org[c]
+                mask = keep[j0 + b0:j0 + b1, i0 + a0:i0 + a1]
+                if mask.min(initial=1.0) > 0.99:
+                    continue
+                part = self.phi[c, b0:b1, a0:a1]
+                part *= mask
+                # A cell that was cut in two survives as its larger piece
+                n, lab, stat, _ = cv2.connectedComponentsWithStats((part > 0.3).astype(np.uint8))
+                if n > 2:
+                    big = 1 + int(np.argmax(stat[1:, cv2.CC_STAT_AREA]))
+                    part *= cv2.dilate((lab == big).astype(np.uint8), np.ones((3, 3), np.uint8))
+                self.area[c] = self._patch_area(c)
+        self.kill(ids[self.area[ids] < 0.10 * math.pi * self.r_mean ** 2])
+        ids = self._ids()
+        self._recount(ids)
+        out = self._measure(ids)
+        hit = ids[out[ids, 7] > 6.0]
+        self.shock[hit] = np.maximum(self.shock[hit], self.rng.uniform(0.75, 1.3, len(hit)))
+        self.bare = self._bare_area()
+        self.open = self.healing = True
+        S = np.minimum(self.S, 1.0)
+        near = cv2.GaussianBlur(S, (0, 0), 3.0 * self.size / GRID)
+        np.minimum(self.fill, near, out=self.fill)          # torn cells are thick up to their margin
+        self.version += 1
