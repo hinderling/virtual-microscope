@@ -424,65 +424,42 @@ def _movie_optogenetic(seed: int = 0) -> list[np.ndarray]:
 
 
 def _movie_organoid(seed: int = 0) -> list[np.ndarray]:
-    """7-bud intestinal organoid: 3D confocal Z-stack (DAPI + E-cad) -> BF forskolin swelling."""
+    """Living organoid: focus from pole to equator -> divisions in a crypt -> forskolin and wash-out."""
     from virtual_microscope.backends.organoid import create_sim
 
     stop_realtime_engine()
-    sim = create_sim(
-        outer_radius=102,
-        wall_thickness=24,
-        n_cells=480,
-        n_buds=7,
-        seed=seed,
-        internal_scale=4,
-        lumen_opacity=0.6,
-    )
-    sim.enable_swelling(swell_rate=1.8, max_expansion=38.0, shrink_rate=0.5)
+    sim = create_sim(outer_radius=100, wall_thickness=20, n_cells=480, n_buds=6, seed=seed, lumen_opacity=0.6)
+    sim.state_devices["Temperature"] = {"label": "37"}
 
-    dapi_col = (45.0, 145.0, 255.0)
-    ecad_col = (35.0, 235.0, 60.0)
-
-    # Calibrate fixed fluorescence maxima at equatorial plane (z=0) so poles stay authentic
-    sim.set_focal_plane(0.0)
-    dapi_eq = snap_mode(sim, mode=1, exposure=55.0).astype(np.float32)
-    ecad_eq = snap_mode(sim, mode=2, exposure=55.0).astype(np.float32)
-    dapi_hi = max(float(np.percentile(dapi_eq, 99.8)), 165.0)
-    ecad_hi = max(float(np.percentile(ecad_eq, 99.8)), 165.0)
-
-    def _snap_fluo_slice() -> np.ndarray:
-        d = _tint_fixed_range(snap_mode(sim, mode=1, exposure=55.0), dapi_col, 0.0, dapi_hi)
-        e = _tint_fixed_range(snap_mode(sim, mode=2, exposure=55.0), ecad_col, 0.0, ecad_hi)
+    def organoid_fluo(obj: int) -> np.ndarray:
+        sim.current_objectiv = obj
+        d = _tint_fixed_range(snap_mode(sim, mode=1, exposure=55.0), (45.0, 145.0, 255.0), 4.0, 185.0)
+        e = _tint_fixed_range(snap_mode(sim, mode=2, exposure=55.0), (35.0, 235.0, 60.0), 4.0, 200.0)
         return screen_merge(d, e)
 
-    n_frames = 96
-    frames: list[np.ndarray] = []
+    def organoid_bright() -> np.ndarray:
+        sim.current_objectiv = 10
+        return to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
 
-    for i in range(n_frames):
-        if i < 44:
-            # Phase 1a: Confocal Z-stack sweep lower off-plane buds (-68) -> equatorial (0) -> upper (+68)
-            s = smoothstep(0.0, 43.0, float(i))
-            z = -68.0 + 136.0 * s
-            sim.set_focal_plane(z)
-            frames.append(_snap_fluo_slice())
-        elif i < 56:
-            # Phase 1b: Smooth return glide from upper plane (+68) back to equatorial lumen (0)
-            s = smoothstep(44.0, 55.0, float(i))
-            z = 68.0 * (1.0 - s)
-            sim.set_focal_plane(z)
-            frames.append(_snap_fluo_slice())
-        else:
-            # Phase 2: Equatorial brightfield + live forskolin/CFTR lumen swelling
-            sim.set_focal_plane(0.0)
-            if i == 56:
-                sim.state_devices["Perfusion"] = {"label": "Drug"}
-            sim.step(dt=0.65)
-            bf = to_rgb_gray(snap_mode(sim, mode=0, exposure=50.0))
-            if i < 68:
-                fl = _snap_fluo_slice()
-                a = smoothstep(56.0, 67.0, float(i))
-                frames.append(crossfade(fl, bf, a))
-            else:
-                frames.append(bf)
+    frames: list[np.ndarray] = []
+    for i in range(126):
+        if i < 34:                       # optical sections from the lower pole to the equator
+            sim.set_focal_plane(-88.0 * (1.0 - smoothstep(0.0, 33.0, float(i))))
+            sim.step(0.05)
+            frames.append(organoid_fluo(10))
+        elif i < 76:                     # life in the crypts at 20x
+            sim.step(0.3)
+            frame = organoid_fluo(20)
+            if i < 40:
+                frame = crossfade(organoid_fluo(10), frame, smoothstep(33.0, 40.0, float(i)))
+            frames.append(frame)
+        else:                            # forskolin swells the lumen, wash-out lets it collapse
+            sim.state_devices["Perfusion"] = {"label": "Drug" if i < 106 else "Wash"}
+            sim.step(0.9)
+            frame = organoid_bright()
+            if i < 82:
+                frame = crossfade(organoid_fluo(20), frame, smoothstep(75.0, 82.0, float(i)))
+            frames.append(frame)
 
     del sim
     return frames
