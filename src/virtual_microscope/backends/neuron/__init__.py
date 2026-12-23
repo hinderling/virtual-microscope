@@ -1,13 +1,13 @@
-"""neuron backend for virtual-microscope (DIV 14 primary hippocampal neuronal culture)."""
+"""neuron backend for virtual-microscope (hippocampal culture, about two weeks in vitro)."""
 
 BACKEND_INFO = {
     "description": (
-        "Simulates living DIV 14 primary hippocampal neurons cultured over a flat "
-        "protoplasmic astrocyte feeder carpet. Combines native physical transmitted "
-        "optics (Phase-Contrast, DIC, Brightfield, Darkfield) with MAP2-GFP/GCaMP6f "
-        "calcium imaging, synaptophysin presynaptic boutons, bidirectional kinesin/dynein "
-        "axonal & dendritic vesicular transport, ChR2 SLM optogenetics, and reversible "
-        "TTX / Bicuculline pharmacology."
+        "Living hippocampal neurons, about two weeks in vitro, on a carpet of astrocytes. "
+        "Dendrites, spines, axons with boutons and growth cones are elastic, moving "
+        "structures drawn afresh in every frame. Membrane potential, spikes and calcium are "
+        "computed for every neuron, dendrite and spine. Phase contrast (DIC, brightfield and "
+        "darkfield on a MicroscopeRig), a MAP2-GFP/GCaMP6f channel and synaptophysin-mScarlet3 "
+        "show the same cells. Microglia crawl through the network and clear debris."
     ),
     "channels": ["phase-contrast", "MAP2-GFP", "synaptophysin"],
     "continuous": True,
@@ -19,49 +19,44 @@ BACKEND_INFO = {
         "DeformableMirror",
         "SIMPattern",
     ],
-    "specimen": "DIV 14 primary hippocampal neurons over an astrocyte feeder monolayer",
+    "specimen": "Primary hippocampal neurons (DIV 14) on an astrocyte layer",
     "modality": "Phase-contrast / DIC + 2-channel epifluorescence + SLM ChR2 optogenetics",
     "instrument_class": "compound_microscope",
     "experiment_guide": (
-        "Observe plump pyramidal, multipolar, and bipolar hippocampal neurons with "
-        "translucent oval nuclei, prominent 3D nucleoli, tapering spiny dendrites, and "
-        "crisscrossing axonal fascicles resting over a flat cobblestone astrocyte carpet. "
-        "Switch between phase-contrast (or Brightfield/DIC/Darkfield on MicroscopeRig) "
-        "and 2-channel fluorescence: MAP2-GFP/GCaMP6f shows dendritic arbors, motile "
-        "spines, and propagating back-propagating action potential (bAP) Ca2+ waves "
-        "(strictly preserving dark ovoid nuclear exclusion), while synaptophysin reveals "
-        "presynaptic boutons apposed to spines alongside live bidirectional axonal "
-        "vesicular transport. Project a uint8 mask onto the SLM (core.setSLMImage + "
-        "core.displaySLMImage) to optically depolarize targeted ChR2 neurons and evoke "
-        "downstream synaptic cascades. Use Perfusion='Drug' (TTX) to silence spiking "
-        "while vesicular transport continues, Perfusion='Drug_B' (Bicuculline) to block "
-        "GABA_A inhibition and evoke synchronized high-amplitude network bursts, and "
-        "Perfusion='Wash' or 'Off' to recover spontaneous firing."
+        "MAP2-GFP: watch single neurons fire and, every few seconds, the whole network burst "
+        "together; the signal rises fast and fades slowly, and runs from the soma into the "
+        "dendrites. At 40x and 100x look for spines and for single synapses that light up on "
+        "their own. Synaptophysin: boutons sit along axons where they touch dendrites, vesicle "
+        "packets travel both ways, pause at boutons and turn round. Phase contrast: find growth "
+        "cones with moving filopodia, crawling microglia that push neurites aside, glial "
+        "nuclei and mitochondria, debris and gaps in the glial layer; focus through soma, "
+        "neurites and glia with the Z stage. Aim the SLM at one soma (core.setSLMImage + "
+        "core.displaySLMImage): it fires, and its postsynaptic partners follow some "
+        "tenths of a second later. Perfusion 'Drug' (TTX) stops all spikes while single synapses and "
+        "transport go on; 'Drug_B' (bicuculline) turns the activity into large synchronous "
+        "bursts; 'Wash' restores it. sim.get_label_image('soma' | 'nucleus' | 'neuron') "
+        "returns the true segmentation of the present view."
     ),
     "device_effects": {
         "SLM": (
-            "ChR2 optogenetic stimulation: illuminating a neuron's soma or proximal "
-            "hillock optically depolarizes it, evoking an immediate GCaMP6f Ca2+ flash, "
-            "a propagating dendritic bAP wave, and a downstream synaptic cascade across "
-            "connected postsynaptic neurons"
+            "ChR2: blue light on a soma depolarises the neuron for as long as it is lit; it "
+            "fires, calcium rises within a few tenths of a second and spreads into the "
+            "dendrites, and connected neurons follow"
         ),
         "Perfusion": (
-            "'Drug' delivers TTX (Na+ channel blocker — silences action potentials while "
-            "axonal vesicular transport continues); 'Drug_B' delivers Bicuculline (GABA_A "
-            "antagonist — evokes synchronized high-amplitude network bursts); 'Wash' or "
-            "'Off' restores spontaneous activity; 'Fix' freezes all dynamics"
+            "'Drug' washes in TTX (Na+ channels blocked: no action potentials, miniature "
+            "synaptic events and transport continue); 'Drug_B' washes in bicuculline (GABA_A "
+            "blocked: large synchronous bursts); 'Wash' or 'Off' removes the drug; 'Fix' stops "
+            "everything"
         ),
-        "Temperature": (
-            "Q10 (~2.4) kinetic scaling of spiking rate, GCaMP6f decay, dendritic spine "
-            "motility, and bidirectional kinesin/dynein vesicular transport speed"
-        ),
+        "Temperature": "Q10 of about 2.4 for firing, calcium decay, motility and vesicle transport",
         "Modality": "Switches optical PSF and bleaching profile (widefield_scout, confocal, sted_burst)",
-        "DeformableMirror": "Applies adaptive optics wavefront correction to sharpen diffraction-limited boutons and spines",
-        "SIMPattern": "Enables structured illumination super-resolution reconstruction of spines and presynaptic puncta",
+        "DeformableMirror": "Adds or corrects wavefront aberrations; boutons and spines are good test objects",
+        "SIMPattern": "Structured illumination for super-resolution of spines and boutons",
     },
     "key_parameters": {
-        "n_neurons": "Number of hippocampal neurons in the dish (default 8)",
-        "world_size": "World size in pixels (default 512)",
+        "n_neurons": "Number of neurons in the field (default 8)",
+        "world_size": "World size in pixels (default 512; 1 px is about 0.5 um)",
         "seed": "Deterministic random seed (default 42)",
     },
 }
@@ -73,7 +68,7 @@ from virtual_microscope.backends.neuron.sim import NeuronSim
 
 
 def create_sim(n_neurons=8, world_size=512, seed=42, internal_scale=4) -> NeuronSim:
-    """Create a living primary hippocampal neuron simulation."""
+    """Create a living hippocampal culture."""
     return NeuronSim(
         n_neurons=n_neurons,
         world_size=world_size,
